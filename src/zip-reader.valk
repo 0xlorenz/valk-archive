@@ -341,7 +341,7 @@ class SectionReader is io.Reader {
         }
     }
 
-    fn parse_entry(cd: &[u8], pos: uint, name_length: uint, extra_length: uint) Entry !Error {
+    fn parse_entry(cd: local &[u8], pos: uint, name_length: uint, extra_length: uint) Entry !Error {
         let made_by = le16(cd, pos + 4)
         let flags = le16(cd, pos + 8)
         let crc = le32(cd, pos + 16)
