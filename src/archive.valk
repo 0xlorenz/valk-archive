@@ -3,11 +3,11 @@ use valk.fs
 /// Extracts the ZIP or TAR archive at `path` into the directory `dir`, which is created when
 /// missing.
 ///
-/// The format is recognized by its contents, so a `.tar.gz` needs no special name. Throws
-/// `unsafe_path` for an entry that would end up outside `dir`: an absolute name, a `..`
-/// component, a symlink or hard link that points out of `dir`, or a path through a symlink.
-/// A ZIP archive is checked before anything is written; a TAR archive is read as a stream,
-/// so the entries before an unsafe one are already written.
+/// The format is recognized by its contents, so a `.tar.gz` or `.tar.zst` needs no special
+/// name. Throws `unsafe_path` for an entry that would end up outside `dir`: an absolute name,
+/// a `..` component, a symlink or hard link that points out of `dir`, or a path through a
+/// symlink. A ZIP archive is checked before anything is written; a TAR archive is read as a
+/// stream, so the entries before an unsafe one are already written.
 ///
 /// Files get their mode without setuid, setgid, sticky and group or other write bits, and
 /// always owner read and write. Existing files are replaced.
@@ -32,14 +32,15 @@ use valk.fs
 /// Creates an archive at `path` with everything below the directory `dir`, named relative to
 /// it.
 ///
-/// The format follows the extension: `.zip`, `.tar`, or `.tar.gz` / `.tgz` for a
-/// gzip-compressed TAR. Throws `unsupported` for any other extension. See `Writer.add_tree`.
+/// The format follows the extension: `.zip`, `.tar`, `.tar.gz` / `.tgz` for a gzip-compressed
+/// TAR, or `.tar.zst` / `.tzst` for a Zstandard-compressed TAR. Throws `unsupported` for any
+/// other extension. See `Writer.add_tree`.
 + fn create(path: String, dir: String) !Error {
     let lower = path.lower()
     let writer: Writer = <{
         if lower.ends_with(".zip") : return ZipWriter.create(path) !>
-        if lower.ends_with(".tar") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") : return TarWriter.create(path) !>
-        throw .unsupported { message: "Cannot tell the archive format of '" + path + "': use .zip, .tar, .tar.gz or .tgz" }
+        if lower.ends_with(".tar") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".tar.zst") || lower.ends_with(".tzst") : return TarWriter.create(path) !>
+        throw .unsupported { message: "Cannot tell the archive format of '" + path + "': use .zip, .tar, .tar.gz, .tgz, .tar.zst or .tzst" }
     }
     writer.add_tree(dir) !>
     writer.close() !>

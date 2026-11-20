@@ -19,7 +19,8 @@ Namespaces: [main](#main)
 Thrown when an archive cannot be read, written or extracted.
 
 - `format`: the data is not a valid ZIP or TAR archive, or ends too early.
-- `checksum`: an entry's CRC-32, or a TAR header checksum, does not match.
+- `checksum`: an entry's CRC-32, a TAR header checksum, or a Zstandard checksum does not
+  match.
 - `unsupported`: a feature this package does not read, such as encryption or a compression
   method other than stored and deflate.
 - `unsafe_path`: an entry would be written outside the destination directory: an absolute
@@ -52,19 +53,20 @@ What an archive entry is.
 Creates an archive at `path` with everything below the directory `dir`, named relative to
 it.
 
-The format follows the extension: `.zip`, `.tar`, or `.tar.gz` / `.tgz` for a
-gzip-compressed TAR. Throws `unsupported` for any other extension. See `Writer.add_tree`.
+The format follows the extension: `.zip`, `.tar`, `.tar.gz` / `.tgz` for a gzip-compressed
+TAR, or `.tar.zst` / `.tzst` for a Zstandard-compressed TAR. Throws `unsupported` for any
+other extension. See `Writer.add_tree`.
 
 ### extract
 
 Extracts the ZIP or TAR archive at `path` into the directory `dir`, which is created when
 missing.
 
-The format is recognized by its contents, so a `.tar.gz` needs no special name. Throws
-`unsafe_path` for an entry that would end up outside `dir`: an absolute name, a `..`
-component, a symlink or hard link that points out of `dir`, or a path through a symlink.
-A ZIP archive is checked before anything is written; a TAR archive is read as a stream,
-so the entries before an unsafe one are already written.
+The format is recognized by its contents, so a `.tar.gz` or `.tar.zst` needs no special
+name. Throws `unsafe_path` for an entry that would end up outside `dir`: an absolute name,
+a `..` component, a symlink or hard link that points out of `dir`, or a path through a
+symlink. A ZIP archive is checked before anything is written; a TAR archive is read as a
+stream, so the entries before an unsafe one are already written.
 
 Files get their mode without setuid, setgid, sticky and group or other write bits, and
 always owner read and write. Existing files are replaced.
@@ -192,17 +194,20 @@ Reads the contents of the current TAR entry; returned by `TarReader.stream`.
 Fills `buf` with the next bytes of the entry and returns the count; 0 at the end.
 
 ```js
-// Reads a TAR archive entry by entry from any `io.Reader`, gzip-compressed or not.
+// Reads a TAR archive entry by entry from any `io.Reader`, uncompressed, gzip-compressed or Zstandard-compressed.
 + class TarReader {
+    // Maximum uncompressed bytes allowed when decompressing a Zstandard archive; 0 means unlimited. Defaults to 1 GiB.
+    + max_zstd_size: uint
+
     // Closes the file that `open` opened. A reader over another source leaves closing it to its owner.
     + fn close() void
     // Extracts the rest of the archive into the directory `dir`, which is created when missing.
     + fn extract(dir: String) void !Error
-    // Reads a TAR archive from `source`. Gzip data is recognized and decompressed.
+    // Reads a TAR archive from `source`. Gzip and Zstandard data are recognized and decompressed.
     + static fn new(source: Reader) TarReader
     // Returns the next entry, or `null` after the last one.
     + fn next() ?Entry !Error
-    // Opens the TAR file at `path`, which may be gzip-compressed (`.tar.gz`, `.tgz`).
+    // Opens the TAR file at `path`, which may be gzip-compressed (`.tar.gz`, `.tgz`) or Zstandard-compressed (`.tar.zst`, `.tzst`).
     + static fn open(path: String) TarReader !Error
     // Returns the contents of the current entry, or what is left of them.
     + fn read() String !Error
@@ -215,10 +220,12 @@ Fills `buf` with the next bytes of the entry and returns the count; 0 at the end
 
 ### TarReader
 
-Reads a TAR archive entry by entry from any `io.Reader`, gzip-compressed or not.
+Reads a TAR archive entry by entry from any `io.Reader`, uncompressed, gzip-compressed or
+Zstandard-compressed.
 
-Only one chunk of the input is held in memory, so a `.tar.gz` of any size streams
-through. Reads ustar, PAX (long names, large sizes, exact times) and GNU long names.
+Uncompressed and `.tar.gz` archives hold only one chunk of the input in memory; `.tar.zst`
+archives are decompressed in memory up to `max_zstd_size`. Reads ustar, PAX (long names,
+large sizes, exact times) and GNU long names.
 
 ```valk
 let tar = archive.TarReader.open("backup.tar.gz") ! panic(E.message)
@@ -228,6 +235,11 @@ while true {
     if entry.is_file() : println(entry.name + ": " + tar.read() ! panic(E.message))
 }
 ```
+
+#### max_zstd_size
+
+Maximum uncompressed bytes allowed when decompressing a Zstandard archive; 0 means
+unlimited. Defaults to 1 GiB.
 
 #### close
 
@@ -244,7 +256,8 @@ already written then. Devices and FIFOs are skipped. See `archive.extract`.
 
 #### new
 
-Reads a TAR archive from `source`. Gzip data is recognized and decompressed.
+Reads a TAR archive from `source`. Gzip and Zstandard data are recognized and
+decompressed.
 
 bzip2 and xz are recognized too, and throw `unsupported` on the first `next`.
 
@@ -257,7 +270,8 @@ next call; what is left of them is skipped.
 
 #### open
 
-Opens the TAR file at `path`, which may be gzip-compressed (`.tar.gz`, `.tgz`).
+Opens the TAR file at `path`, which may be gzip-compressed (`.tar.gz`, `.tgz`) or
+Zstandard-compressed (`.tar.zst`, `.tzst`).
 
 The file closes when the last entry was read, or on `close`.
 
@@ -276,7 +290,7 @@ Returns an `io.Reader` over the contents of the current entry.
 It reads nothing more once `next` is called.
 
 ```js
-// Writes a TAR archive in the PAX format, gzip-compressed or not, to any `io.Writer`.
+// Writes a TAR archive in the PAX format — uncompressed, gzip-compressed or Zstandard-compressed — to any `io.Writer`.
 + class TarWriter is Writer {
     // Adds a file with the contents `data`.
     + fn add(name: String, data: local &[u8], options: Options (Options{})) void !Error
@@ -296,12 +310,15 @@ It reads nothing more once `next` is called.
     + static fn create(path: String) TarWriter !Error
     // Writes a TAR archive to `out`, gzip-compressed when `gzip` is set.
     + static fn new(out: Writer, gzip: bool (false)) TarWriter
+    // Writes a Zstandard-compressed TAR archive to `out` at `level` (0 stores, 1 is fastest, 9 is smallest).
+    + static fn new_zstd(out: Writer, level: uint (3)) TarWriter
 }
 ```
 
 ### TarWriter
 
-Writes a TAR archive in the PAX format, gzip-compressed or not, to any `io.Writer`.
+Writes a TAR archive in the PAX format — uncompressed, gzip-compressed or
+Zstandard-compressed — to any `io.Writer`.
 
 Names and link targets that do not fit a ustar header, sizes from 8 GiB and times outside
 the ustar range are written in PAX records, which every current `tar` reads.
@@ -363,14 +380,22 @@ Calling it again does nothing.
 
 Creates the file at `path`, or replaces it, and writes a TAR archive to it.
 
-A path that ends in `.gz` or `.tgz` gets a gzip-compressed archive. `close` closes the
-file.
+A path that ends in `.gz` or `.tgz` gets a gzip-compressed archive; `.zst` or `.tzst`
+gets a Zstandard-compressed archive. `close` closes the file.
 
 #### new
 
 Writes a TAR archive to `out`, gzip-compressed when `gzip` is set.
 
 `close` ends the archive but does not close `out`.
+
+#### new_zstd
+
+Writes a Zstandard-compressed TAR archive to `out` at `level` (0 stores, 1 is fastest,
+9 is smallest).
+
+Entries are buffered and compressed on `close`. `close` ends the archive but does not
+close `out`.
 
 ```js
 // What `ZipWriter` and `TarWriter` have in common, for code that writes either format.

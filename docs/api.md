@@ -80,17 +80,20 @@ Namespaces: [main](#main)
 ```
 
 ```js
-// Reads a TAR archive entry by entry from any `io.Reader`, gzip-compressed or not.
+// Reads a TAR archive entry by entry from any `io.Reader`, uncompressed, gzip-compressed or Zstandard-compressed.
 + class TarReader {
+    // Maximum uncompressed bytes allowed when decompressing a Zstandard archive; 0 means unlimited. Defaults to 1 GiB.
+    + max_zstd_size: uint
+
     // Closes the file that `open` opened. A reader over another source leaves closing it to its owner.
     + fn close() void
     // Extracts the rest of the archive into the directory `dir`, which is created when missing.
     + fn extract(dir: String) void !Error
-    // Reads a TAR archive from `source`. Gzip data is recognized and decompressed.
+    // Reads a TAR archive from `source`. Gzip and Zstandard data are recognized and decompressed.
     + static fn new(source: Reader) TarReader
     // Returns the next entry, or `null` after the last one.
     + fn next() ?Entry !Error
-    // Opens the TAR file at `path`, which may be gzip-compressed (`.tar.gz`, `.tgz`).
+    // Opens the TAR file at `path`, which may be gzip-compressed (`.tar.gz`, `.tgz`) or Zstandard-compressed (`.tar.zst`, `.tzst`).
     + static fn open(path: String) TarReader !Error
     // Returns the contents of the current entry, or what is left of them.
     + fn read() String !Error
@@ -102,7 +105,7 @@ Namespaces: [main](#main)
 ```
 
 ```js
-// Writes a TAR archive in the PAX format, gzip-compressed or not, to any `io.Writer`.
+// Writes a TAR archive in the PAX format — uncompressed, gzip-compressed or Zstandard-compressed — to any `io.Writer`.
 + class TarWriter is Writer {
     // Adds a file with the contents `data`.
     + fn add(name: String, data: local &[u8], options: Options (Options{})) void !Error
@@ -122,6 +125,8 @@ Namespaces: [main](#main)
     + static fn create(path: String) TarWriter !Error
     // Writes a TAR archive to `out`, gzip-compressed when `gzip` is set.
     + static fn new(out: Writer, gzip: bool (false)) TarWriter
+    // Writes a Zstandard-compressed TAR archive to `out` at `level` (0 stores, 1 is fastest, 9 is smallest).
+    + static fn new_zstd(out: Writer, level: uint (3)) TarWriter
 }
 ```
 

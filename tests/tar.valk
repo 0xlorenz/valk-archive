@@ -10,6 +10,14 @@ fn tar_of(gzip: bool, build: fn(archive.TarWriter)(void !archive.Error)) String 
     return out.to_string()
 }
 
+fn tar_zstd_of(level: uint, build: fn(archive.TarWriter)(void !archive.Error)) String {
+    let out = ByteBuffer.new()
+    let tar = archive.TarWriter.new_zstd(out, level)
+    build(tar) !!
+    tar.close() !!
+    return out.to_string()
+}
+
 test "TAR round trip" {
     let text = sample_text(100000)
     let long_name = "dir/" + "x".repeat(150) + "/file.txt"
@@ -113,4 +121,113 @@ test "TAR damage is detected" {
     let failed5 = false
     tar_entries("BZh91AY&SY" + "x".repeat(600)) ! failed5 = E.code == E.unsupported
     assert(failed5)
+}
+
+test "TAR zstd round trip" {
+    let text = sample_text(100000)
+    let long_name = "dir/" + "x".repeat(150) + "/file.txt"
+    let longer_name = "y".repeat(300)
+    let split_name = "a".repeat(90) + "/" + "b".repeat(90) + "/c.txt"
+    let build = fn(tar: archive.TarWriter) !archive.Error {
+        tar.add("a.txt", "hello", archive.Options { mtime: 1700000000, mode: 0c640 }) !>
+        tar.add_dir("dir", archive.Options { mtime: 1600000000 }) !>
+        tar.add("dir/big.txt", text) !>
+        tar.add_from("streamed.txt", TrickleReader { text: text, step: 999 }, text.length) !>
+        tar.add(long_name, "long") !>
+        tar.add(longer_name, "longer") !>
+        tar.add(split_name, "split") !>
+        tar.add("naïve.txt", "unicode") !>
+        tar.add_symlink("link", "x".repeat(120)) !>
+        tar.add("old.txt", "old", archive.Options { mtime: -1000 }) !>
+        tar.add("future.txt", "future", archive.Options { mtime: 0c77777777777 + 10 }) !>
+        tar.add("empty", "") !>
+    }
+    each Array[uint]{ 0, 3, 9 } as level {
+        let data = tar_zstd_of(level, build)
+        assert(data.length >= 4 && data[0] == 0x28 && data[1] == 0xb5 && data[2] == 0x2f && data[3] == 0xfd)
+        let entries = tar_entries(data) !!
+        assert(entries.length == 12)
+        let a = entries[0][0]
+        assert(a.name == "a.txt" && a.size == 5 && a.mtime == 1700000000 && a.mode == 0c640 && a.is_file())
+        assert(entries[0][1] == "hello")
+        let dir = entries[1][0]
+        assert(dir.name == "dir" && dir.is_dir() && dir.mode == 0c755 && dir.mtime == 1600000000)
+        assert(entries[2][1] == text)
+        assert(entries[3][1] == text)
+        assert(entries[4][0].name == long_name && entries[4][1] == "long")
+        assert(entries[5][0].name == longer_name && entries[5][1] == "longer")
+        assert(entries[6][0].name == split_name && entries[6][1] == "split")
+        assert(entries[7][0].name == "naïve.txt")
+        let link = entries[8][0]
+        assert(link.kind == archive.EntryKind.symlink && link.link == "x".repeat(120) && link.size == 0)
+        assert(entries[9][0].mtime == -1000)
+        assert(entries[10][0].mtime == 0c77777777777 + 10)
+        assert(entries[11][1] == "")
+    }
+    // Streaming entry APIs over Zstd TAR
+    let stream_data = tar_zstd_of(3, fn(tar: archive.TarWriter) !archive.Error {
+        tar.add("one", text) !>
+        tar.add("two", "second") !>
+    })
+    let reader = archive.TarReader.new(TrickleReader { text: stream_data, step: 333 })
+    let one = reader.next() !! ?! panic("missing")
+    assert(one.name == "one")
+    let st = reader.stream()
+    let buf = [u8]{ 0 x 50 }
+    assert(st.read(buf) !! == 50)
+    let two = reader.next() !! ?! panic("missing")
+    assert(two.name == "two")
+    assert(st.read(buf) !! == 0)
+    let out = ByteBuffer.new()
+    assert(reader.read_into(out) !! == 6)
+    assert(out == "second")
+    assert(!isset(reader.next() !!))
+}
+
+test "TAR zstd damage and limits" {
+    let data = tar_zstd_of(3, fn(tar: archive.TarWriter) !archive.Error {
+        tar.add("a.txt", sample_text(30000)) !>
+    })
+    // Magic only / truncated
+    let failed1 = false
+    tar_entries("\x28\xb5\x2f\xfd") ! failed1 = E.code == E.format
+    assert(failed1)
+    let failed2 = false
+    tar_entries(data.range(0, data.length / 2)) ! failed2 = E.code == E.format
+    assert(failed2)
+    // Corrupted trailing XXH64 content checksum
+    let bad_ck = ByteBuffer.new()
+    bad_ck.write(data)
+    bad_ck[bad_ck.length - 1] = bad_ck[bad_ck.length - 1] ^ 0xff
+    let failed3 = false
+    tar_entries(bad_ck.to_string()) ! failed3 = E.code == E.checksum
+    assert(failed3)
+    // Corrupted payload inside frame
+    let bad_body = ByteBuffer.new()
+    bad_body.write(data)
+    bad_body[8] = bad_body[8] ^ 0xff
+    let failed4 = false
+    tar_entries(bad_body.to_string()) ! failed4 = E.code == E.format || E.code == E.checksum
+    assert(failed4)
+    // Uncompressed size limit is enforced
+    let limited = archive.TarReader.new(TrickleReader { text: data, step: 512 })
+    limited.max_zstd_size = 4096
+    let failed5 = false
+    limited.next() ! failed5 = E.code == E.format
+    assert(failed5)
+    // Unlimited (0) reads fine
+    let unlimited = archive.TarReader.new(TrickleReader { text: data, step: 512 })
+    unlimited.max_zstd_size = 0
+    let entry = unlimited.next() !! ?! panic("missing")
+    assert(entry.name == "a.txt")
+    // Empty TAR inside a valid Zstd frame
+    assert((tar_entries(compress.zstd("")) !!).length == 0)
+    // Skippable frame before a Zstd TAR frame
+    let skippable = ByteBuffer.new()
+    skippable.write_u32_le(0x184d2a50)
+    skippable.write_u32_le(4)
+    skippable.write("SKIP")
+    skippable.write(data)
+    let skip_entries = tar_entries(skippable.to_string()) !!
+    assert(skip_entries.length == 1 && skip_entries[0][0].name == "a.txt")
 }

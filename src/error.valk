@@ -1,7 +1,8 @@
 /// Thrown when an archive cannot be read, written or extracted.
 ///
 /// - `format`: the data is not a valid ZIP or TAR archive, or ends too early.
-/// - `checksum`: an entry's CRC-32, or a TAR header checksum, does not match.
+/// - `checksum`: an entry's CRC-32, a TAR header checksum, or a Zstandard checksum does not
+///   match.
 /// - `unsupported`: a feature this package does not read, such as encryption or a compression
 ///   method other than stored and deflate.
 /// - `unsafe_path`: an entry would be written outside the destination directory: an absolute

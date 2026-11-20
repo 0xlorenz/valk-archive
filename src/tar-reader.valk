@@ -5,6 +5,8 @@ use valk.compress
 value TAR_CHUNK (65536)
 // PAX and GNU long-name headers larger than this are refused
 value TAR_META_LIMIT (16777216)
+// Default limit on uncompressed bytes for Zstandard TAR archives (1 GiB)
+value TAR_ZSTD_LIMIT (1073741824)
 
 // Hands out `prefix` first, then reads `source`
 class PrefixReader is io.Reader {
@@ -24,10 +26,27 @@ class PrefixReader is io.Reader {
     }
 }
 
-/// Reads a TAR archive entry by entry from any `io.Reader`, gzip-compressed or not.
+// Hands out `data` in chunks
+class BytesReader is io.Reader {
+    data: &[u8]
+    at: uint (0)
+
+    + fn read(buf: local mut &[u8]) uint !io.IoError {
+        if this.at >= this.data.length : return 0
+        let count = this.data.length - this.at
+        if count > buf.length : count = buf.length
+        copy_into(this.data.view(this.at, count), buf)
+        this.at += count
+        return count
+    }
+}
+
+/// Reads a TAR archive entry by entry from any `io.Reader`, uncompressed, gzip-compressed or
+/// Zstandard-compressed.
 ///
-/// Only one chunk of the input is held in memory, so a `.tar.gz` of any size streams
-/// through. Reads ustar, PAX (long names, large sizes, exact times) and GNU long names.
+/// Uncompressed and `.tar.gz` archives hold only one chunk of the input in memory; `.tar.zst`
+/// archives are decompressed in memory up to `max_zstd_size`. Reads ustar, PAX (long names,
+/// large sizes, exact times) and GNU long names.
 ///
 /// ```valk
 /// let tar = archive.TarReader.open("backup.tar.gz") ! panic(E.message)
@@ -38,6 +57,9 @@ class PrefixReader is io.Reader {
 /// }
 /// ```
 + class TarReader {
+    /// Maximum uncompressed bytes allowed when decompressing a Zstandard archive; 0 means
+    /// unlimited. Defaults to 1 GiB.
+    + max_zstd_size: uint (TAR_ZSTD_LIMIT)
     - source: io.Reader
     - file: ?fs.FileStream (null)
     - file_size: uint (0)
@@ -54,14 +76,16 @@ class PrefixReader is io.Reader {
     - generation: uint (0)
     - globals: Map[String] (.{})
 
-    /// Reads a TAR archive from `source`. Gzip data is recognized and decompressed.
+    /// Reads a TAR archive from `source`. Gzip and Zstandard data are recognized and
+    /// decompressed.
     ///
     /// bzip2 and xz are recognized too, and throw `unsupported` on the first `next`.
     + static fn new(source: io.Reader) TarReader {
         return TarReader { source: source, chunk: [u8]{ 0 x TAR_CHUNK } }
     }
 
-    /// Opens the TAR file at `path`, which may be gzip-compressed (`.tar.gz`, `.tgz`).
+    /// Opens the TAR file at `path`, which may be gzip-compressed (`.tar.gz`, `.tgz`) or
+    /// Zstandard-compressed (`.tar.zst`, `.tzst`).
     ///
     /// The file closes when the last entry was read, or on `close`.
     + static fn open(path: String) TarReader !Error {
@@ -208,6 +232,31 @@ class PrefixReader is io.Reader {
         if got >= 2 && head[0] == 0x1f && head[1] == 0x8b {
             let prefix = head.to_string()
             this.source = compress.Decompressor.new(PrefixReader { prefix: prefix, source: this.source }, compress.Format.gzip)
+            return
+        }
+        if is_zstd(head) {
+            let cap = this.file_size > got ? this.file_size : got
+            let compressed = ByteBuffer.new(cap)
+            compressed.write(head)
+            if got == 512 {
+                if this.max_zstd_size == 0 {
+                    io.copy(this.source, compressed) ! throw .io { message: "Reading the TAR archive failed" }
+                } else {
+                    let in_limit = this.max_zstd_size <= uint.$max / 2 ? this.max_zstd_size + this.max_zstd_size / 4 + 65536 : uint.$max
+                    let extra = in_limit > got ? in_limit - got : 0
+                    io.copy_n(this.source, compressed, extra) ! throw .io { message: "Reading the TAR archive failed" }
+                    let probe = [u8]{ 0 x 1 }
+                    let more = read_some(this.source, probe) ! throw .io { message: "Reading the TAR archive failed" }
+                    if more > 0 : throw .format { message: "The Zstandard archive exceeds the size limit" }
+                }
+            }
+            let raw = compress.unzstd(compressed, this.max_zstd_size) ! {
+                if E.code == E.checksum : throw .checksum { message: "The Zstandard checksum does not match" }
+                if E.code == E.too_large : throw .format { message: "The Zstandard archive exceeds the size limit" }
+                if E.code == E.truncated : throw .format { message: "The Zstandard archive ends early" }
+                throw .format { message: "The Zstandard archive is damaged" }
+            }
+            this.source = BytesReader { data: raw }
             return
         }
         if got >= 3 && head.starts_with("BZh") : throw .unsupported { message: "bzip2-compressed TAR archives are not supported" }
@@ -365,6 +414,12 @@ class PrefixReader is io.Reader {
         if this.generation != this.tar.generation : return 0
         return this.tar.read_data(buf) ! throw .read
     }
+}
+
+fn is_zstd(head: local &[u8]) bool {
+    if head.length < 4 : return false
+    if head[0] == 0x28 && head[1] == 0xb5 && head[2] == 0x2f && head[3] == 0xfd : return true
+    return head[0] >= 0x50 && head[0] <= 0x5f && head[1] == 0x2a && head[2] == 0x4d && head[3] == 0x18
 }
 
 fn is_zero_block(block: local &[u8]) bool {

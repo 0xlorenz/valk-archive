@@ -1,5 +1,6 @@
 use archive
 use valk.fs
+use valk.core
 
 // Writes a small tree to disk
 fn make_tree(dir: String) {
@@ -40,9 +41,13 @@ fn same_tree(a: String, b: String) bool {
 test "Create and extract a directory" {
     let root = temp_dir("roundtrip")
     make_tree(root + "/src")
-    each Array[String]{ "out.zip", "out.tar", "out.tar.gz", "out.tgz" } as name {
+    each Array[String]{ "out.zip", "out.tar", "out.tar.gz", "out.tgz", "out.tar.zst", "out.tzst" } as name {
         let path = root + "/" + name
         archive.create(path, root + "/src") !!
+        if name.ends_with(".zst") || name.ends_with(".tzst") {
+            let bytes = fs.read(path) !!
+            assert(bytes.length >= 4 && bytes[0] == 0x28 && bytes[1] == 0xb5 && bytes[2] == 0x2f && bytes[3] == 0xfd)
+        }
         let dest = root + "/x-" + name
         archive.extract(path, dest) !!
         assert(same_tree(root + "/src", dest))
@@ -52,9 +57,37 @@ test "Create and extract a directory" {
         #end
         assert(fs.is_dir(dest + "/empty"))
     }
+    // Auto-detect Zstd without a .zst/.tzst extension
+    fs.copy(root + "/out.tar.zst", root + "/mystery.bin") !!
+    archive.extract(root + "/mystery.bin", root + "/x-mystery") !!
+    assert(same_tree(root + "/src", root + "/x-mystery"))
     let failed = false
     archive.create(root + "/out.rar", root + "/src") ! failed = E.code == E.unsupported
     assert(failed)
+}
+
+test "TAR zstd interoperability with system tar" {
+    #if OS != "win"
+    let has_zstd, _ = core.exec("command -v zstd")
+    let has_tar, _ = core.exec("command -v tar")
+    if has_zstd == 0 && has_tar == 0 {
+        let root = temp_dir("zstd-interop")
+        make_tree(root + "/src")
+        // valk-archive writes .tar.zst, system tar --zstd extracts it
+        archive.create(root + "/from-valk.tar.zst", root + "/src") !!
+        fs.create_dir_all(root + "/sys-out") !!
+        let rc1, out1 = core.exec("tar --zstd -xf " + root + "/from-valk.tar.zst -C " + root + "/sys-out")
+        if rc1 != 0 : println("tar --zstd -xf failed: " + out1)
+        assert(rc1 == 0)
+        assert(same_tree(root + "/src", root + "/sys-out"))
+        // system tar --zstd writes .tar.zst, valk-archive extracts it
+        let rc2, out2 = core.exec("tar --zstd -cf " + root + "/from-sys.tar.zst -C " + root + "/src .")
+        if rc2 != 0 : println("tar --zstd -cf failed: " + out2)
+        assert(rc2 == 0)
+        archive.extract(root + "/from-sys.tar.zst", root + "/valk-out") !!
+        assert(same_tree(root + "/src", root + "/valk-out"))
+    }
+    #end
 }
 
 test "Extract refuses unsafe entries" {

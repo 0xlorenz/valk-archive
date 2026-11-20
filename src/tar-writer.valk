@@ -5,7 +5,8 @@ use valk.compress
 // The largest value an 11-digit octal field holds
 value OCTAL_MAX (0c77777777777)
 
-/// Writes a TAR archive in the PAX format, gzip-compressed or not, to any `io.Writer`.
+/// Writes a TAR archive in the PAX format — uncompressed, gzip-compressed or
+/// Zstandard-compressed — to any `io.Writer`.
 ///
 /// Names and link targets that do not fit a ustar header, sizes from 8 GiB and times outside
 /// the ustar range are written in PAX records, which every current `tar` reads.
@@ -19,6 +20,9 @@ value OCTAL_MAX (0c77777777777)
 + class TarWriter is Writer {
     - output: Output
     - compressor: ?compress.Compressor (null)
+    - zstd_out: ?io.Writer (null)
+    - zstd_buf: ?ByteBuffer (null)
+    - zstd_level: uint (3)
     - file: ?fs.FileStream (null)
     - closed: bool (false)
 
@@ -31,14 +35,24 @@ value OCTAL_MAX (0c77777777777)
         return TarWriter { output: Output { out: compressor }, compressor: compressor }
     }
 
+    /// Writes a Zstandard-compressed TAR archive to `out` at `level` (0 stores, 1 is fastest,
+    /// 9 is smallest).
+    ///
+    /// Entries are buffered and compressed on `close`. `close` ends the archive but does not
+    /// close `out`.
+    + static fn new_zstd(out: io.Writer, level: uint (3)) TarWriter {
+        let buf = ByteBuffer.new()
+        return TarWriter { output: Output { out: buf }, zstd_out: out, zstd_buf: buf, zstd_level: level }
+    }
+
     /// Creates the file at `path`, or replaces it, and writes a TAR archive to it.
     ///
-    /// A path that ends in `.gz` or `.tgz` gets a gzip-compressed archive. `close` closes the
-    /// file.
+    /// A path that ends in `.gz` or `.tgz` gets a gzip-compressed archive; `.zst` or `.tzst`
+    /// gets a Zstandard-compressed archive. `close` closes the file.
     + static fn create(path: String) TarWriter !Error {
         let file = fs.stream(path, fs.OpenOptions { read: false, write: fs.WriteMode.truncate, create: true }) ! throw .io { message: "Cannot create '" + path + "'" }
         let lower = path.lower()
-        let writer = TarWriter.new(file, lower.ends_with(".gz") || lower.ends_with(".tgz"))
+        let writer = lower.ends_with(".zst") || lower.ends_with(".tzst") ? TarWriter.new_zstd(file) : TarWriter.new(file, lower.ends_with(".gz") || lower.ends_with(".tgz"))
         writer.file = file
         return writer
     }
@@ -87,6 +101,16 @@ value OCTAL_MAX (0c77777777777)
         output.flush() ! throw .io { message: "Writing the archive failed" }
         let compressor = this.compressor
         if isset(compressor) : compressor.close() ! throw .io { message: "Writing the archive failed" }
+        let zstd_out = this.zstd_out
+        let zstd_buf = this.zstd_buf
+        if isset(zstd_out) && isset(zstd_buf) {
+            compress.zstd_into(zstd_buf, zstd_out, this.zstd_level) ! {
+                let file = this.file
+                if isset(file) : file.close() _
+                throw .io { message: "Writing the archive failed" }
+            }
+            zstd_buf.clear()
+        }
         let file = this.file
         if isset(file) : file.close() ! throw .io { message: "Writing the archive failed" }
     }

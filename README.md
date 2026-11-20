@@ -4,7 +4,7 @@ ZIP and TAR for [Valk](https://valk-lang.dev): list, read, stream and extract ar
 them entry by entry or from a directory. Written in Valk on top of the standard library's
 `valk.compress`, with no os-package dependencies.
 
-Requires Valk 0.7.8 or newer.
+Requires Valk 0.8.10 or newer.
 
 ## Install
 
@@ -21,8 +21,8 @@ archive.extract("release.tar.gz", "out") ! panic(E.message)
 archive.create("backup.zip", "photos") ! panic(E.message)
 ```
 
-`extract` recognizes ZIP, TAR and gzip-compressed TAR by their contents. `create` picks the format
-from the extension: `.zip`, `.tar`, `.tar.gz` or `.tgz`.
+`extract` recognizes ZIP, TAR, gzip-compressed TAR and Zstandard-compressed TAR by their contents.
+`create` picks the format from the extension: `.zip`, `.tar`, `.tar.gz`, `.tgz`, `.tar.zst` or `.tzst`.
 
 ## ZIP
 
@@ -73,19 +73,22 @@ while true {
 ```
 
 `TarReader.new(source)` reads any `io.Reader`, such as a socket or `io.stdin()`. Gzip is
-recognized and decompressed as it streams, and only one chunk of the input is held in memory.
+recognized and decompressed as it streams, holding only one chunk of the input in memory;
+Zstandard (`.tar.zst`, `.tzst`) is also recognized by its magic bytes and decompressed in memory up
+to `max_zstd_size` (1 GiB by default).
 `tar.read()`, `tar.read_into(out)` and `tar.stream()` give the contents of the current entry;
 what is not read is skipped by `next`.
 
 ```rust
-let tar = archive.TarWriter.create("backup.tar.gz") ! panic(E.message) // gzip by extension
+let tar = archive.TarWriter.create("backup.tar.gz") ! panic(E.message) // gzip or zstd by extension
 tar.add("notes.txt", "hello") ! panic(E.message)
 tar.add_from("db.dump", source, size) ! panic(E.message)
 tar.add_symlink("latest", "db.dump") ! panic(E.message)
 tar.close() ! panic(E.message)
 ```
 
-`TarWriter.new(out, gzip)` writes to any `io.Writer`. Archives are written in the PAX format:
+`TarWriter.new(out, gzip)` writes uncompressed or gzip-compressed TAR to any `io.Writer`, and
+`TarWriter.new_zstd(out, level)` writes Zstandard-compressed TAR. Archives are written in the PAX format:
 ustar headers, with PAX records for names and link targets that do not fit, sizes from 8 GiB and
 times before 1970 or after 2242. It reads ustar, PAX (also global headers), GNU long names and
 links and base-256 numbers.
@@ -119,8 +122,8 @@ are skipped, and a hard link becomes a copy. Writers refuse the same names.
 ## Errors
 
 `archive.Error` has a `message` and one of these codes: `format` (not a valid archive, or cut
-short), `checksum` (a CRC-32 or TAR header checksum does not match), `unsupported`, `unsafe_path`,
-`missing` (no entry with that name) and `io`.
+short), `checksum` (a CRC-32, TAR header checksum or Zstandard checksum does not match),
+`unsupported`, `unsafe_path`, `missing` (no entry with that name) and `io`.
 
 ## Benchmarks
 
