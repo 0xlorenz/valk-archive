@@ -29,7 +29,7 @@ use valk.compress
     /// Creates the file at `path`, or replaces it, and writes a ZIP archive to it. `close`
     /// closes the file.
     + static fn create(path: String) ZipWriter !Error {
-        let file = fs.stream(path, fs.OpenOptions { read: false, write: fs.WriteMode.truncate, create: true }) ! throw .io { message: "Cannot create '" + path + "'" }
+        let file = fs.stream(path, fs.OpenOptions { read: false, write: fs.WriteMode.truncate, create: true }) ! throw .io("Cannot create '" + path + "'")
         let writer = ZipWriter.new(file)
         writer.file = file
         return writer
@@ -79,12 +79,12 @@ use valk.compress
         if entry.method == 8 {
             let compressor = compress.Compressor.new(output, compress.Format.deflate, options.level)
             entry.crc = copy_exact(source, compressor, size, true) !>
-            compressor.close() ! throw .io { message: "Writing the archive failed" }
+            compressor.close() ! throw .io("Writing the archive failed")
         } else {
             entry.crc = copy_exact(source, output, size, true) !>
         }
         entry.compressed_size = output.offset - start
-        if !zip64 && entry.compressed_size >= MAX32 : throw .io { message: "The entry '" + name + "' compressed to 4 GiB or more" }
+        if !zip64 && entry.compressed_size >= MAX32 : throw .io("The entry '" + name + "' compressed to 4 GiB or more")
         let descriptor = ByteBuffer.new(24)
         descriptor.write_u32_le(SIG_DESCRIPTOR)
         descriptor.write_u32_le(entry.crc)
@@ -198,13 +198,13 @@ use valk.compress
         buf.write_u16_le(comment.length.to(u16))
         buf.write(comment)
         output.put(buf) !>
-        output.flush() ! throw .io { message: "Writing the archive failed" }
+        output.flush() ! throw .io("Writing the archive failed")
         let file = this.file
-        if isset(file) : file.close() ! throw .io { message: "Writing the archive failed" }
+        if isset(file) : file.close() ! throw .io("Writing the archive failed")
     }
 
     fn start(name: String, kind: EntryKind, options: Options) Entry !Error {
-        if this.closed : throw .io { message: "The archive is closed" }
+        if this.closed : throw .io("The archive is closed")
         check_new_name(name) !>
         let path = clean_name(name)
         if kind == EntryKind.directory : path = path + "/"

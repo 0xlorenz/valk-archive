@@ -40,7 +40,7 @@ use valk.fs
     let writer: Writer = <{
         if lower.ends_with(".zip") : return ZipWriter.create(path) !>
         if lower.ends_with(".tar") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".tar.zst") || lower.ends_with(".tzst") : return TarWriter.create(path) !>
-        throw .unsupported { message: "Cannot tell the archive format of '" + path + "': use .zip, .tar, .tar.gz, .tgz, .tar.zst or .tzst" }
+        throw .unsupported("Cannot tell the archive format of '" + path + "': use .zip, .tar, .tar.gz, .tgz, .tar.zst or .tzst")
     }
     writer.add_tree(dir) !>
     writer.close() !>
@@ -48,11 +48,11 @@ use valk.fs
 
 // ZIP files start with a local header, or an end record when empty
 fn is_zip(path: String) bool !Error {
-    let file = fs.stream(path) ! throw .io { message: "Cannot open '" + path + "'" }
+    let file = fs.stream(path) ! throw .io("Cannot open '" + path + "'")
     let head = [u8]{ 0 x 4 }
     let count = read_full(file, head) ! {
         file.close() _
-        throw .io { message: "Cannot read '" + path + "'" }
+        throw .io("Cannot read '" + path + "'")
     }
     file.close() _
     return count == 4 && head[0] == 'P' && head[1] == 'K' && (head[2] == 3 || head[2] == 5) && head[3] == head[2] + 1

@@ -34,10 +34,10 @@ class ZipSource {
             copy_into(this.data.view(offset, count), buf)
             return count
         }
-        if !this.is_open : throw .io { message: "The ZIP archive is closed" }
+        if !this.is_open : throw .io("The ZIP archive is closed")
         let total: uint = 0
         while total < count {
-            let n = io.read(this.fd, buf.view(total, count - total), offset + total) ! throw .io { message: "Reading the ZIP archive failed" }
+            let n = io.read(this.fd, buf.view(total, count - total), offset + total) ! throw .io("Reading the ZIP archive failed")
             if n == 0 : break
             total += n
         }
@@ -46,11 +46,11 @@ class ZipSource {
 
     fn read_exact(offset: uint, length: uint) &[u8] !Error {
         if this.in_memory {
-            if offset > this.size || length > this.size - offset : throw .format { message: "The ZIP archive is truncated" }
+            if offset > this.size || length > this.size - offset : throw .format("The ZIP archive is truncated")
             return this.data.view(offset, length)
         }
         let buf = [u8]{ 0 x length }
-        if (this.read_at(offset, buf) !>) != length : throw .format { message: "The ZIP archive is truncated" }
+        if (this.read_at(offset, buf) !>) != length : throw .format("The ZIP archive is truncated")
         return buf
     }
 }
@@ -91,15 +91,15 @@ class SectionReader is io.Reader {
 
     fn read_checked(buf: local mut &[u8]) uint !Error {
         if this.done || buf.length == 0 : return 0
-        let count = this.inner.read(buf) ! throw .format { message: "The data of the entry is damaged" }
+        let count = this.inner.read(buf) ! throw .format("The data of the entry is damaged")
         if count == 0 {
             this.done = true
-            if this.total != this.expected_size : throw .format { message: "The entry has " + this.total + " bytes instead of " + this.expected_size }
-            if this.crc != this.expected_crc : throw .checksum { message: "The CRC-32 of the entry does not match" }
+            if this.total != this.expected_size : throw .format("The entry has " + this.total + " bytes instead of " + this.expected_size)
+            if this.crc != this.expected_crc : throw .checksum("The CRC-32 of the entry does not match")
             return 0
         }
         this.total += count
-        if this.total > this.expected_size : throw .format { message: "The entry holds more bytes than its size of " + this.expected_size }
+        if this.total > this.expected_size : throw .format("The entry holds more bytes than its size of " + this.expected_size)
         this.crc = crc32(buf.view(0, count), this.crc)
         return count
     }
@@ -122,7 +122,7 @@ class SectionReader is io.Reader {
                 while true {
                     let count = this.read_checked(chunk) !>
                     if count == 0 : break
-                    write_all(out, chunk.view(0, count)) ! throw .io { message: "Writing the entry failed" }
+                    write_all(out, chunk.view(0, count)) ! throw .io("Writing the entry failed")
                     total += count
                 }
                 return total
@@ -156,8 +156,8 @@ class SectionReader is io.Reader {
     ///
     /// The file stays open until `close`.
     + static fn open(path: String) ZipReader !Error {
-        let size = fs.size(path) ! throw .io { message: "Cannot open '" + path + "'" }
-        let fd = fs.open(path) ! throw .io { message: "Cannot open '" + path + "'" }
+        let size = fs.size(path) ! throw .io("Cannot open '" + path + "'")
+        let fd = fs.open(path) ! throw .io("Cannot open '" + path + "'")
         let reader = ZipReader { source: ZipSource { fd: fd, is_open: true, data: "", size: size, in_memory: false } }
         reader.load() ! {
             reader.close()
@@ -235,7 +235,7 @@ class SectionReader is io.Reader {
                     file.close() _
                     throw E
                 }
-                file.close() ! throw .io { message: "Cannot write '" + entry.name + "'" }
+                file.close() ! throw .io("Cannot write '" + entry.name + "'")
                 continue
             }
             target.add(entry) !>
@@ -252,18 +252,18 @@ class SectionReader is io.Reader {
     }
 
     fn get(name: String) Entry !Error {
-        return this.find(name) ?! throw .missing { message: "The archive has no entry '" + name + "'" }
+        return this.find(name) ?! throw .missing("The archive has no entry '" + name + "'")
     }
 
     fn entry_reader(entry: Entry) ZipEntryReader !Error {
-        if (entry.flags & 1) != 0 : throw .unsupported { message: "The entry '" + entry.name + "' is encrypted" }
-        if entry.method != 0 && entry.method != 8 : throw .unsupported { message: "The entry '" + entry.name + "' uses compression method " + entry.method + "; only stored and deflate are supported" }
+        if (entry.flags & 1) != 0 : throw .unsupported("The entry '" + entry.name + "' is encrypted")
+        if entry.method != 0 && entry.method != 8 : throw .unsupported("The entry '" + entry.name + "' uses compression method " + entry.method + "; only stored and deflate are supported")
         let source = this.source
         let offset = this.base + entry.header_offset
         let header = source.read_exact(offset, 30) !>
-        if le32(header, 0) != SIG_LOCAL : throw .format { message: "The local header of '" + entry.name + "' is missing" }
+        if le32(header, 0) != SIG_LOCAL : throw .format("The local header of '" + entry.name + "' is missing")
         let start = offset + 30 + le16(header, 26) + le16(header, 28)
-        if start > source.size || entry.compressed_size > source.size - start : throw .format { message: "The data of '" + entry.name + "' runs past the end of the archive" }
+        if start > source.size || entry.compressed_size > source.size - start : throw .format("The data of '" + entry.name + "' runs past the end of the archive")
         let inner: io.Reader = SectionReader { source: source, offset: start, remaining: entry.compressed_size }
         if source.in_memory : inner = ByteReader.new(source.data.view(start, entry.compressed_size))
         if entry.method == 8 : inner = compress.Decompressor.new(inner, compress.Format.deflate)
@@ -273,7 +273,7 @@ class SectionReader is io.Reader {
     fn load() !Error {
         let source = this.source
         let size = source.size
-        if size < 22 : throw .format { message: "Not a ZIP archive" }
+        if size < 22 : throw .format("Not a ZIP archive")
         let tail_length = size < 65557 ? size : 65557
         let tail_start = size - tail_length
         let tail = source.read_exact(tail_start, tail_length) !>
@@ -288,7 +288,7 @@ class SectionReader is io.Reader {
             if at == 0 : break
             at--
         }
-        if !found : throw .format { message: "Not a ZIP archive: no end of central directory record" }
+        if !found : throw .format("Not a ZIP archive: no end of central directory record")
         let count = le16(tail, at + 10)
         let cd_size = le32(tail, at + 12)
         let cd_offset = le32(tail, at + 16)
@@ -303,7 +303,7 @@ class SectionReader is io.Reader {
                     // Data before the archive moved the record: look right before the locator
                     record_offset = end_start - 20 - 56
                     record = source.read_exact(record_offset, 56) !>
-                    if le32(record, 0) != SIG_EOCD64 : throw .format { message: "The ZIP64 end of central directory record is missing" }
+                    if le32(record, 0) != SIG_EOCD64 : throw .format("The ZIP64 end of central directory record is missing")
                 }
                 count = le64(record, 32)
                 cd_size = le64(record, 40)
@@ -311,20 +311,20 @@ class SectionReader is io.Reader {
                 end_start = record_offset
             }
         }
-        if cd_offset + cd_size > end_start : throw .format { message: "The central directory runs past its end record" }
+        if cd_offset + cd_size > end_start : throw .format("The central directory runs past its end record")
         this.base = end_start - cd_size - cd_offset
-        if count > cd_size / 46 : throw .format { message: "The central directory is too small for " + count + " entries" }
+        if count > cd_size / 46 : throw .format("The central directory is too small for " + count + " entries")
         let cd = source.read_exact(this.base + cd_offset, cd_size) !>
         let entries = Array[Entry].new(count)
         let pos: uint = 0
         let i: uint = 0
         while i < count {
-            if pos + 46 > cd.length || le32(cd, pos) != SIG_CENTRAL : throw .format { message: "The central directory is damaged" }
+            if pos + 46 > cd.length || le32(cd, pos) != SIG_CENTRAL : throw .format("The central directory is damaged")
             let name_length = le16(cd, pos + 28)
             let extra_length = le16(cd, pos + 30)
             let comment_length = le16(cd, pos + 32)
             let next = pos + 46 + name_length + extra_length + comment_length
-            if next > cd.length : throw .format { message: "The central directory is damaged" }
+            if next > cd.length : throw .format("The central directory is damaged")
             entries.append(this.parse_entry(cd, pos, name_length, extra_length) !>)
             pos = next
             i++

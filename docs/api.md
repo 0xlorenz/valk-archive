@@ -7,13 +7,6 @@ Namespaces: [main](#main)
 
 # main
 
-## Errors for 'main'
-
-```js
-// Thrown when an archive cannot be read, written or extracted.
-+ error Error (format, checksum, unsupported, unsafe_path, missing, io) payload { message: String }
-```
-
 ## Enums for 'main'
 
 ```js
@@ -54,6 +47,21 @@ Namespaces: [main](#main)
     + fn is_dir() bool
     // Whether this is a regular file.
     + fn is_file() bool
+}
+```
+
+```js
+// Thrown when an archive cannot be read, written or extracted.
++ union Error {
+    format(String)
+    checksum(String)
+    unsupported(String)
+    unsafe_path(String)
+    missing(String)
+    io(String)
+
+    + get message: String
+    + fn to_string() String
 }
 ```
 

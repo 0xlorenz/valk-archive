@@ -7,27 +7,6 @@ Namespaces: [main](#main)
 
 # main
 
-## Errors for 'main'
-
-```js
-// Thrown when an archive cannot be read, written or extracted.
-+ error Error (format, checksum, unsupported, unsafe_path, missing, io) payload { message: String }
-```
-
-### Error
-
-Thrown when an archive cannot be read, written or extracted.
-
-- `format`: the data is not a valid ZIP or TAR archive, or ends too early.
-- `checksum`: an entry's CRC-32, a TAR header checksum, or a Zstandard checksum does not
-  match.
-- `unsupported`: a feature this package does not read, such as encryption or a compression
-  method other than stored and deflate.
-- `unsafe_path`: an entry would be written outside the destination directory: an absolute
-  name, a `..` component, or a symlink that leads out of it.
-- `missing`: no entry has the name that was asked for.
-- `io`: reading the source or writing the destination failed.
-
 ## Enums for 'main'
 
 ```js
@@ -137,6 +116,35 @@ Whether this is a directory.
 #### is_file
 
 Whether this is a regular file.
+
+```js
+// Thrown when an archive cannot be read, written or extracted.
++ union Error {
+    format(String)
+    checksum(String)
+    unsupported(String)
+    unsafe_path(String)
+    missing(String)
+    io(String)
+
+    + get message: String
+    + fn to_string() String
+}
+```
+
+### Error
+
+Thrown when an archive cannot be read, written or extracted.
+
+- `format(message)`: the data is not a valid ZIP or TAR archive, or ends too early.
+- `checksum(message)`: an entry's CRC-32, a TAR header checksum, or a Zstandard checksum does
+  not match.
+- `unsupported(message)`: a feature this package does not read, such as encryption or a
+  compression method other than stored and deflate.
+- `unsafe_path(message)`: an entry would be written outside the destination directory: an
+  absolute name, a `..` component, or a symlink that leads out of it.
+- `missing(message)`: no entry has the name that was asked for.
+- `io(message)`: reading the source or writing the destination failed.
 
 ```js
 // How an entry is written. Every field has a default:

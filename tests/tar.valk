@@ -98,20 +98,20 @@ test "TAR damage is detected" {
     copy.write(data)
     copy[10] = 'Z'
     let failed1 = false
-    tar_entries(copy.to_string()) ! failed1 = E.code == E.checksum
+    tar_entries(copy.to_string()) ! failed1 = E is .checksum
     assert(failed1)
     // Cut inside the data
     let failed2 = false
-    tar_entries(data.range(0, 1500)) ! failed2 = E.code == E.format
+    tar_entries(data.range(0, 1500)) ! failed2 = E is .format
     assert(failed2)
     // Cut inside a header
     let failed3 = false
-    tar_entries(data.range(0, 300)) ! failed3 = E.code == E.format
+    tar_entries(data.range(0, 300)) ! failed3 = E is .format
     assert(failed3)
     // A truncated gzip stream
     let gz = compress.gzip(data)
     let failed4 = false
-    tar_entries(gz.range(0, gz.length / 2)) ! failed4 = E.code == E.format || E.code == E.io
+    tar_entries(gz.range(0, gz.length / 2)) ! failed4 = E is .format || E is .io
     assert(failed4)
     // Without end blocks it still reads
     let entries = tar_entries(data.range(0, 512 + 3072)) !!
@@ -119,7 +119,7 @@ test "TAR damage is detected" {
     // An empty input is an empty archive
     assert((tar_entries("") !!).length == 0)
     let failed5 = false
-    tar_entries("BZh91AY&SY" + "x".repeat(600)) ! failed5 = E.code == E.unsupported
+    tar_entries("BZh91AY&SY" + "x".repeat(600)) ! failed5 = E is .unsupported
     assert(failed5)
 }
 
@@ -190,30 +190,30 @@ test "TAR zstd damage and limits" {
     })
     // Magic only / truncated
     let failed1 = false
-    tar_entries("\x28\xb5\x2f\xfd") ! failed1 = E.code == E.format
+    tar_entries("\x28\xb5\x2f\xfd") ! failed1 = E is .format
     assert(failed1)
     let failed2 = false
-    tar_entries(data.range(0, data.length / 2)) ! failed2 = E.code == E.format
+    tar_entries(data.range(0, data.length / 2)) ! failed2 = E is .format
     assert(failed2)
     // Corrupted trailing XXH64 content checksum
     let bad_ck = ByteBuffer.new()
     bad_ck.write(data)
     bad_ck[bad_ck.length - 1] = bad_ck[bad_ck.length - 1] ^ 0xff
     let failed3 = false
-    tar_entries(bad_ck.to_string()) ! failed3 = E.code == E.checksum
+    tar_entries(bad_ck.to_string()) ! failed3 = E is .checksum
     assert(failed3)
     // Corrupted payload inside frame
     let bad_body = ByteBuffer.new()
     bad_body.write(data)
     bad_body[8] = bad_body[8] ^ 0xff
     let failed4 = false
-    tar_entries(bad_body.to_string()) ! failed4 = E.code == E.format || E.code == E.checksum
+    tar_entries(bad_body.to_string()) ! failed4 = E is .format || E is .checksum
     assert(failed4)
     // Uncompressed size limit is enforced
     let limited = archive.TarReader.new(TrickleReader { text: data, step: 512 })
     limited.max_zstd_size = 4096
     let failed5 = false
-    limited.next() ! failed5 = E.code == E.format
+    limited.next() ! failed5 = E is .format
     assert(failed5)
     // Unlimited (0) reads fine
     let unlimited = archive.TarReader.new(TrickleReader { text: data, step: 512 })

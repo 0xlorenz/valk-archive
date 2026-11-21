@@ -27,6 +27,17 @@ fn check_entry(sample: String, entry: archive.Entry, data: String, expect: Expec
     return true
 }
 
+fn error_kind(e: archive.Error) String {
+    return match e : String {
+        .format(_) => "format"
+        .checksum(_) => "checksum"
+        .unsupported(_) => "unsupported"
+        .unsafe_path(_) => "unsafe_path"
+        .missing(_) => "missing"
+        .io(_) => "io"
+    }
+}
+
 fn read_zip(sample: Sample) bool !archive.Error {
     let zip = archive.ZipReader.open("tests/samples/" + sample.file) !>
     defer zip.close()
@@ -35,7 +46,7 @@ fn read_zip(sample: Sample) bool !archive.Error {
         // Reading a file entry fails
         let entry = zip.entries.find(fn(e: archive.Entry) bool { return e.is_file() }) ! return false
         let failed = false
-        zip.read(entry.name) ! failed = E.code.name() == first.error
+        zip.read(entry.name) ! failed = error_kind(E) == first.error
         return failed
     }
     if zip.entries.length != sample.entries.length : return false

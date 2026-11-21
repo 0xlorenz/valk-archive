@@ -4,7 +4,7 @@ ZIP and TAR for [Valk](https://valk-lang.dev): list, read, stream and extract ar
 them entry by entry or from a directory. Written in Valk on top of the standard library's
 `valk.compress`, with no os-package dependencies.
 
-Requires Valk 0.8.10 or newer.
+Requires Valk 0.9.1 or newer.
 
 ## Install
 
@@ -121,7 +121,7 @@ are skipped, and a hard link becomes a copy. Writers refuse the same names.
 
 ## Errors
 
-`archive.Error` has a `message` and one of these codes: `format` (not a valid archive, or cut
+`archive.Error` has a `message` and one of these variants: `format` (not a valid archive, or cut
 short), `checksum` (a CRC-32, TAR header checksum or Zstandard checksum does not match),
 `unsupported`, `unsafe_path`, `missing` (no entry with that name) and `io`.
 

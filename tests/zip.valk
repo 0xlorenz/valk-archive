@@ -48,7 +48,10 @@ test "ZIP round trip in memory" {
     assert(link.link == "dir/big.txt")
     assert(!isset(zip.find("nope")))
     let failed1 = false
-    zip.read("nope") ! failed1 = E.code == E.missing
+    zip.read("nope") ! {
+        failed1 = E is .missing
+        assert(E.to_string() == E.message)
+    }
     assert(failed1)
 }
 
@@ -73,7 +76,7 @@ test "ZIP streaming in and out" {
     // A source shorter than its size
     let writer = archive.ZipWriter.new(ByteBuffer.new())
     let failed2 = false
-    writer.add_from("short", TrickleReader { text: "abc", step: 1 }, 10) ! failed2 = E.code == E.io
+    writer.add_from("short", TrickleReader { text: "abc", step: 1 }, 10) ! failed2 = E is .io
     assert(failed2)
 }
 
@@ -90,19 +93,19 @@ test "ZIP damage is detected" {
     copy[100] = copy[100] ^ 1
     let zip = archive.ZipReader.from_bytes(copy.to_string()) !!
     let failed3 = false
-    zip.read("x.txt") ! failed3 = E.code == E.checksum
+    zip.read("x.txt") ! failed3 = E is .checksum
     assert(failed3)
     assert(zip.read("y.txt") !! == text)
     let reader = zip.stream("x.txt") !!
     let failed4 = false
-    io.read_all(reader) ! failed4 = E.code == E.read
+    io.read_all(reader) ! failed4 = E is .read
     assert(failed4)
     // Not a ZIP at all, or cut short
     let failed5 = false
-    archive.ZipReader.from_bytes("hello world, this is not a zip archive") ! failed5 = E.code == E.format
+    archive.ZipReader.from_bytes("hello world, this is not a zip archive") ! failed5 = E is .format
     assert(failed5)
     let failed6 = false
-    archive.ZipReader.from_bytes(data.range(0, data.length - 30)) ! failed6 = E.code == E.format
+    archive.ZipReader.from_bytes(data.range(0, data.length - 30)) ! failed6 = E is .format
     assert(failed6)
 }
 
@@ -135,13 +138,13 @@ test "ZIP names" {
     let data = zip_of(fn(zip: archive.ZipWriter) !archive.Error {
         zip.add("./a//b.txt", "x") !>
         let failed7 = false
-        zip.add("../evil", "x") ! failed7 = E.code == E.unsafe_path
+        zip.add("../evil", "x") ! failed7 = E is .unsafe_path
         assert(failed7)
         let failed8 = false
-        zip.add("/abs", "x") ! failed8 = E.code == E.unsafe_path
+        zip.add("/abs", "x") ! failed8 = E is .unsafe_path
         assert(failed8)
         let failed9 = false
-        zip.add("", "x") ! failed9 = E.code == E.unsafe_path
+        zip.add("", "x") ! failed9 = E is .unsafe_path
         assert(failed9)
     })
     let zip = archive.ZipReader.from_bytes(data) !!

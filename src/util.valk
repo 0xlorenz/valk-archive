@@ -26,7 +26,7 @@ class Output is io.Writer {
     }
 
     fn put(data: local &[u8]) !Error {
-        this.write(data) ! throw .io { message: "Writing the archive failed" }
+        this.write(data) ! throw .io("Writing the archive failed")
     }
 
     fn flush() !io.IoError {
@@ -54,7 +54,7 @@ fn read_full(source: io.Reader, buf: local mut &[u8]) uint !io.IoError {
     let total: uint = 0
     while total < buf.length {
         let count = source.read(buf.view(total, buf.length - total)) ! {
-            if E.code == E.closed : return total
+            if E is .closed : return total
             throw E
         }
         if count == 0 : break
@@ -184,11 +184,11 @@ fn clean_name(name: String) String {
 
 // Throws when a name would leave the directory it is extracted into
 fn check_name(name: String) !Error {
-    if name.contains_byte(0) : throw .unsafe_path { message: "The entry name '" + name.escape() + "' holds a zero byte" }
-    if name.starts_with("/") || name.starts_with("\\") : throw .unsafe_path { message: "The entry name '" + name + "' is an absolute path" }
-    if name.length >= 2 && name[1] == ':' : throw .unsafe_path { message: "The entry name '" + name + "' starts with a drive letter" }
+    if name.contains_byte(0) : throw .unsafe_path("The entry name '" + name.escape() + "' holds a zero byte")
+    if name.starts_with("/") || name.starts_with("\\") : throw .unsafe_path("The entry name '" + name + "' is an absolute path")
+    if name.length >= 2 && name[1] == ':' : throw .unsafe_path("The entry name '" + name + "' starts with a drive letter")
     each name.replace("\\", "/").split("/") as part {
-        if part == ".." : throw .unsafe_path { message: "The entry name '" + name + "' leaves the directory with '..'" }
+        if part == ".." : throw .unsafe_path("The entry name '" + name + "' leaves the directory with '..'")
     }
 }
 
@@ -220,12 +220,12 @@ extern fn readlink(pathname: cstring, buf: ptr, bufsiz: uint) int;
 // Returns the target of a symlink
 fn read_link(path: String) String !Error {
     #if OS == "win"
-    throw .unsupported { message: "Reading symlinks is not supported on Windows" }
+    throw .unsupported("Reading symlinks is not supported on Windows")
     #else
     @unsafe
     let buf = [u8]{ 0 x 4096 }
     let length = readlink(path.data_cstring, buf.data.@cast(ptr), 4096)
-    if length < 0 || length.to(uint) >= 4096 : throw .io { message: "Cannot read the symlink '" + path + "'" }
+    if length < 0 || length.to(uint) >= 4096 : throw .io("Cannot read the symlink '" + path + "'")
     return buf.view(0, length.to(uint)).to_string()
     #end
 }
