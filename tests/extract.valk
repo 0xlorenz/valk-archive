@@ -159,7 +159,7 @@ fn raw_tar(name: String, type: u8, link: String) String {
     put(148, "        ")
     let sum: uint = 0
     each block as byte : sum += byte
-    let text = sum.to_base(8).pad_left('0', 6)
+    let text = sum.to_base(8).pad_left(6, '0')
     put(148, text)
     block[154] = 0
     let out = ByteBuffer.new()

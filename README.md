@@ -4,7 +4,7 @@ ZIP and TAR for [Valk](https://valk-lang.dev): list, read, stream and extract ar
 them entry by entry or from a directory. Written in Valk on top of the standard library's
 `valk.compress`, with no os-package dependencies.
 
-Requires Valk 0.9.1 or newer.
+Requires Valk 0.10.0 or newer.
 
 ## Install
 
