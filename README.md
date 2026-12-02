@@ -9,7 +9,7 @@ Requires Valk 0.10.0 or newer.
 ## Install
 
 ```
-vman install github.com/zikue/valk-archive
+vman install github.com/0xlorenz/valk-archive
 ```
 
 ## Whole directories
