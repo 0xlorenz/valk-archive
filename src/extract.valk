@@ -1,74 +1,285 @@
+use valk.io
 use valk.fs
 
-fn check_entry(entry: Entry) !Error {
+fn check_entry(entry: Entry, options: ExtractOptions (ExtractOptions{})) !Error {
     check_name(entry.name) !>
-    if entry.kind == EntryKind.symlink && !link_stays_inside(entry.name, entry.link) {
-        throw .unsafe_path("The symlink '" + entry.name + "' points outside the directory, to '" + entry.link + "'")
+    let clean = strip_path(clean_name(entry.name), options.strip_components)
+    if options.strip_components > 0 && clean.length == 0 : return
+    if entry.kind == EntryKind.symlink {
+        if !options.allow_symlinks : throw .unsafe_path("Symlinks are disabled: '" + entry.name + "'")
+        if clean.length == 0 : throw .unsafe_path("The symlink '" + entry.name + "' has no name")
+        if !link_stays_inside(clean, entry.link) {
+            throw .unsafe_path("The symlink '" + entry.name + "' points outside the directory, to '" + entry.link + "'")
+        }
     }
     if entry.kind == EntryKind.hardlink {
+        if !options.allow_hardlinks : throw .unsafe_path("Hard links are disabled: '" + entry.name + "'")
+        if clean.length == 0 : throw .unsafe_path("The hard link '" + entry.name + "' has no name")
         check_name(entry.link) ! throw .unsafe_path("The hard link '" + entry.name + "' points outside the directory, to '" + entry.link + "'")
+        if strip_path(clean_name(entry.link), options.strip_components).length == 0 {
+            throw .unsafe_path("The hard link '" + entry.name + "' points outside the directory, to '" + entry.link + "'")
+        }
     }
 }
 
-// Writes entries below one directory, and never through a symlink
+// Pushes target path components in reverse order so `pop_last` yields them front-to-back
+fn push_target_parts(pending: Array[String], target: String) {
+    let parts = target.replace("\\", "/").split("/")
+    let i = parts.length
+    while i > 0 {
+        i--
+        pending.append(parts[i])
+    }
+}
+
+// Verifies that resolving symlink `name -> target` through known and on-disk symlinks stays
+// inside the extraction root without escaping or looping.
+fn resolve_symlink_stays_inside(name: String, target: String, symlinks: Map[String], root: ?String, watched: ?HashSet[String]) bool {
+    if target.length == 0 || target.contains_byte(0) : return false
+    if target.starts_with("/") || target.starts_with("\\") : return false
+    if target.length >= 2 && target[1] == ':' : return false
+    let stack = name.split("/")
+    stack.pop_last() _
+    let pending = Array[String]{}
+    push_target_parts(pending, target)
+    let has_dotdot = target.replace("\\", "/").split("/").contains("..")
+    let expansions: uint = 0
+    while pending.length > 0 {
+        let part = pending.pop_last() ! break
+        if part.length == 0 || part == "." : continue
+        if part == ".." {
+            if stack.length == 0 : return false
+            stack.pop_last() _
+            continue
+        }
+        stack.append(part)
+        let cur = stack.join("/")
+        if isset(watched) && has_dotdot : watched.add(cur)
+        let link_target: ?String = null
+        if symlinks.has(cur) {
+            link_target = symlinks.get(cur) !? null
+        } else if isset(root) {
+            let disk_path = fs.add(root, cur)
+            if fs.is_symlink(disk_path) {
+                link_target = fs.read_link(disk_path) ! return false
+            }
+        }
+        if isset(link_target) {
+            expansions++
+            if expansions > 40 : return false
+            if link_target.length == 0 || link_target.contains_byte(0) : return false
+            if link_target.starts_with("/") || link_target.starts_with("\\") : return false
+            if link_target.length >= 2 && link_target[1] == ':' : return false
+            stack.pop_last() _
+            push_target_parts(pending, link_target)
+        }
+    }
+    return true
+}
+
+// Enforces a byte limit while writing one extracted file
+class LimitedWriter is io.Writer {
+    inner: io.Writer
+    has_limit: bool
+    limit: uint
+    written: uint (0)
+    exceeded: bool (false)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        if this.has_limit && data.length > this.limit - this.written {
+            this.exceeded = true
+            throw .write
+        }
+        write_all(this.inner, data) !>
+        this.written += data.length
+        return data.length
+    }
+}
+
+// Writes entries below one directory, never through a symlink, enforcing ExtractOptions
 class Extractor {
     root: String
+    options: ExtractOptions (ExtractOptions{})
     // Directories below the root that are known to be real directories
     dirs: HashSet[String] (.{})
+    // Symlinks created in this extraction (clean_path -> target)
+    symlinks: Map[String] (.{})
+    // Paths traversed by earlier symlinks whose targets contain `..`
+    symlink_watches: HashSet[String] (.{})
+    dotdot_symlinks: Array[(String, String)] (.{})
+    // Directories whose mtime should be restored at the end
+    dir_mtimes: Array[(String, int)] (.{})
+    entries_seen: uint (0)
+    total_written: uint (0)
 
-    static fn new(dir: String) Extractor !Error {
+    static fn new(dir: String, options: ExtractOptions (ExtractOptions{})) Extractor !Error {
         fs.create_dir_all(dir) ! throw .io("Cannot create the directory '" + dir + "'")
-        return Extractor { root: fs.resolve(dir) }
+        return Extractor { root: fs.resolve(dir), options: options }
     }
 
-    // Creates the file of an entry, with its parent directories
-    fn create_file(entry: Entry) fs.FileStream !Error {
-        let path = this.prepare(entry) !>
-        if path.length == 0 : throw .io("The entry '" + entry.name + "' has no name")
+    // Applies entry-count limit, filter, safety check and strip_components; returns null to skip
+    fn accept(entry: Entry) ?String !Error {
+        this.entries_seen++
+        if this.options.max_entries > 0 && this.entries_seen > this.options.max_entries {
+            throw .format("The archive exceeds the limit of " + this.options.max_entries + " entries")
+        }
+        let filter = this.options.filter
+        if isset(filter) && !filter(entry) : return null
+        check_entry(entry, this.options) !>
+        let clean = strip_path(clean_name(entry.name), this.options.strip_components)
+        if this.options.strip_components > 0 && clean.length == 0 : return null
+        return clean
+    }
+
+    // Checks size limits for an entry and returns a (has_limit, max_bytes) pair
+    fn file_budget(entry: Entry) (bool, uint) !Error {
+        let max_file = this.options.max_file_size
+        let max_total = this.options.max_total_size
+        if max_file > 0 && entry.size > max_file {
+            throw .format("The entry '" + entry.name + "' exceeds the file size limit of " + max_file + " bytes")
+        }
+        if max_total > 0 && entry.size > max_total - this.total_written {
+            throw .format("Extracting '" + entry.name + "' exceeds the total size limit of " + max_total + " bytes")
+        }
+        let has_limit = false
+        let limit: uint = 0
+        if max_file > 0 {
+            has_limit = true
+            limit = max_file
+        }
+        if max_total > 0 {
+            let rem = max_total - this.total_written
+            if !has_limit || rem < limit {
+                has_limit = true
+                limit = rem
+            }
+        }
+        return (has_limit, limit)
+    }
+
+    fn limited_writer(file: fs.FileStream, entry: Entry) LimitedWriter !Error {
+        let has_limit, limit = this.file_budget(entry) !>
+        return LimitedWriter { inner: file, has_limit: has_limit, limit: limit }
+    }
+
+    fn record_written(bytes: uint) {
+        this.total_written += bytes
+    }
+
+    // Creates the file of an entry, with its parent directories; returns (null, "") when skipped
+    fn create_file(entry: Entry, clean: String) (?fs.FileStream, String) !Error {
+        if clean.length == 0 : throw .io("The entry '" + entry.name + "' has no name")
+        let path = this.prepare(entry, clean) !>
+        if !isset(path) : return (null, "")
         let file = fs.stream(path, fs.OpenOptions { read: false, write: fs.WriteMode.truncate, create: true, permissions: file_mode(entry.mode) }) ! throw .io("Cannot create '" + path + "'")
         #if OS != "win"
-        fs.chmod(path, file_mode(entry.mode)) ! throw .io("Cannot set the mode of '" + path + "'")
+        fs.chmod(path, file_mode(entry.mode)) ! {
+            file.close() _
+            throw .io("Cannot set the mode of '" + path + "'")
+        }
         #end
-        return file
+        return (file, path)
+    }
+
+    fn apply_mtime(path: String, mtime: int) {
+        if !this.options.preserve_mtime || mtime <= 0 : return
+        let sec = mtime.to(uint)
+        if sec > uint.$max / 1000000000 : return
+        fs.set_modified_time(path, sec * 1000000000) _
+    }
+
+    // Restores directory modification times in reverse order so child writes don't clobber them
+    fn finish() {
+        if !this.options.preserve_mtime : return
+        let i = this.dir_mtimes.length
+        while i > 0 {
+            i--
+            let item = this.dir_mtimes[i]
+            this.apply_mtime(item[0], item[1])
+        }
     }
 
     // Directories and links; other kinds are skipped
-    fn add(entry: Entry) !Error {
-        check_entry(entry) !>
+    fn add(entry: Entry, clean: String) !Error {
         if entry.kind == EntryKind.directory {
-            let clean = clean_name(entry.name)
-            if clean.length > 0 : this.make_dirs(clean, true) !>
+            if clean.length > 0 {
+                this.make_dirs(clean, true) !>
+                if this.options.preserve_mtime && entry.mtime > 0 {
+                    this.dir_mtimes.append((fs.add(this.root, clean), entry.mtime))
+                }
+            }
             return
         }
         if entry.kind == EntryKind.symlink {
-            let path = this.prepare(entry) !>
+            if clean.length == 0 : throw .unsafe_path("The symlink '" + entry.name + "' has no name")
+            // Tentatively include this symlink so cycles (`a -> b`, `b -> a`) and reverse
+            // chains (`sub/b -> a/..`, then `sub/a -> ..`) are detected immediately
+            let prev = this.symlinks.get(clean) !? null
+            this.symlinks.set(clean, entry.link)
+            let ok = resolve_symlink_stays_inside(clean, entry.link, this.symlinks, this.root, this.symlink_watches)
+            if ok && this.symlink_watches.has(clean) {
+                each this.dotdot_symlinks as pair {
+                    if !resolve_symlink_stays_inside(pair[0], pair[1], this.symlinks, this.root, null) {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            if isset(prev) : this.symlinks.set(clean, prev)
+            else : this.symlinks.remove(clean)
+            if !ok {
+                throw .unsafe_path("The symlink '" + entry.name + "' points outside the directory, to '" + entry.link + "'")
+            }
+            let path = this.prepare(entry, clean) !>
+            if !isset(path) : return
             fs.symlink(path, entry.link) ! throw .io("Cannot create the symlink '" + path + "'")
+            this.symlinks.set(clean, entry.link)
+            if entry.link.replace("\\", "/").split("/").contains("..") {
+                this.dotdot_symlinks.append((clean, entry.link))
+            }
             return
         }
         if entry.kind == EntryKind.hardlink {
-            let source_name = clean_name(entry.link)
+            if clean.length == 0 : throw .unsafe_path("The hard link '" + entry.name + "' has no name")
+            let source_name = strip_path(clean_name(entry.link), this.options.strip_components)
+            if source_name.length == 0 : throw .unsafe_path("The hard link '" + entry.name + "' points outside the directory, to '" + entry.link + "'")
             this.make_dirs(source_name, false) !>
             let source = fs.add(this.root, source_name)
             if fs.is_symlink(source) || !fs.is_file(source) : throw .io("The hard link '" + entry.name + "' points to '" + entry.link + "', which is not an extracted file")
-            let path = this.prepare(entry) !>
+            let src_size = fs.size(source) ! throw .io("Cannot read '" + source + "'")
+            if this.options.max_file_size > 0 && src_size > this.options.max_file_size {
+                throw .format("The hard link '" + entry.name + "' exceeds the file size limit of " + this.options.max_file_size + " bytes")
+            }
+            if this.options.max_total_size > 0 && src_size > this.options.max_total_size - this.total_written {
+                throw .format("Extracting '" + entry.name + "' exceeds the total size limit of " + this.options.max_total_size + " bytes")
+            }
+            let path = this.prepare(entry, clean) !>
+            if !isset(path) : return
             fs.copy(source, path) ! throw .io("Cannot create '" + path + "'")
+            this.total_written += src_size
+            this.apply_mtime(path, entry.mtime)
         }
     }
 
-    // Checks the entry, creates its parents and clears the place it goes to
-    fn prepare(entry: Entry) String !Error {
-        check_entry(entry) !>
-        let clean = clean_name(entry.name)
-        if clean.length == 0 : return ""
+    // Creates parents and clears the destination according to `options.overwrite`; returns null on skip
+    fn prepare(entry: Entry, clean: String) ?String !Error {
+        if clean.length == 0 : return null
         this.make_dirs(clean, false) !>
         let path = fs.add(this.root, clean)
-        if fs.is_symlink(path) {
-            fs.delete_file(path) ! throw .io("Cannot replace '" + path + "'")
-        } else if fs.is_dir(path) {
-            throw .io("Cannot extract '" + entry.name + "': a directory is in the way")
-        } else if fs.exists(path) {
-            // A new file, so an existing hard link is not written through
-            fs.delete_file(path) ! throw .io("Cannot replace '" + path + "'")
+        let is_link = fs.is_symlink(path)
+        let exists = is_link || fs.exists(path)
+        if exists {
+            if this.options.overwrite == Overwrite.skip : return null
+            if this.options.overwrite == Overwrite.error : throw .io("Cannot extract '" + entry.name + "': '" + path + "' already exists")
+            if is_link {
+                fs.delete_file(path) ! throw .io("Cannot replace '" + path + "'")
+                this.symlinks.remove(clean)
+            } else if fs.is_dir(path) {
+                throw .io("Cannot extract '" + entry.name + "': a directory is in the way")
+            } else {
+                // A new file, so an existing hard link is not written through
+                fs.delete_file(path) ! throw .io("Cannot replace '" + path + "'")
+            }
         }
         return path
     }

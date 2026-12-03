@@ -3,6 +3,21 @@ use valk.time
 use valk.fs
 
 value FLUSH_SIZE (65536)
+// Cap initial ByteBuffer preallocation from untrusted archive headers (1 MiB)
+value MAX_PREALLOC (1048576)
+
+fn checked_add(a: uint, b: uint) ?uint $inline {
+    if b > uint.$max - a : return null
+    return a + b
+}
+
+// Safe initial ByteBuffer capacity from an untrusted entry size
+fn initial_cap(size: uint, max_size: uint (0)) uint {
+    let cap = size
+    if max_size > 0 && cap > max_size : cap = max_size
+    if cap > MAX_PREALLOC : cap = MAX_PREALLOC
+    return cap
+}
 
 // Buffers small writes to `out` and counts every byte, so writers know their offset
 class Output is io.Writer {
@@ -192,9 +207,25 @@ fn check_name(name: String) !Error {
     }
 }
 
+// Drops `count` leading path components from a cleaned path; returns "" if nothing remains
+fn strip_path(clean: String, count: uint) String {
+    if count == 0 || clean.length == 0 : return clean
+    let parts = clean.split("/")
+    if count >= parts.length : return ""
+    let out = ByteBuffer.new(clean.length)
+    let i = count
+    while i < parts.length {
+        if i > count : out.write_byte('/')
+        out.write(parts[i])
+        i++
+    }
+    return out.to_string()
+}
+
 // Whether a link target, relative to the directory of `name`, stays inside the root
 fn link_stays_inside(name: String, target: String) bool {
     if target.length == 0 : return false
+    if target.contains_byte(0) : return false
     if target.starts_with("/") || target.starts_with("\\") : return false
     if target.length >= 2 && target[1] == ':' : return false
     let parts = clean_name(name).split("/")
@@ -212,73 +243,7 @@ fn link_stays_inside(name: String, target: String) bool {
     return true
 }
 
-#if OS != "win"
-// The same prototype as the standard library's, which keeps it private
-extern fn readlink(pathname: cstring, buf: ptr, bufsiz: uint) int;
-#end
-
 // Returns the target of a symlink
 fn read_link(path: String) String !Error {
-    #if OS == "win"
-    throw .unsupported("Reading symlinks is not supported on Windows")
-    #else
-    @unsafe
-    let buf = [u8]{ 0 x 4096 }
-    let length = readlink(path.data_cstring, buf.data.@cast(ptr), 4096)
-    if length < 0 || length.to(uint) >= 4096 : throw .io("Cannot read the symlink '" + path + "'")
-    return buf.view(0, length.to(uint)).to_string()
-    #end
-}
-
-//
-// CRC-32 by slicing 8 bytes at a time, several times faster than a byte at a time
-//
-
-global crc_tables: ?mut &[u32] (null)
-
-fn crc_table() mut &[u32] {
-    let existing = crc_tables
-    if isset(existing) : return existing
-    let t = [u32]{ 0 x 2048 }
-    let i: uint = 0
-    while i < 256 {
-        let c = i.to(u32)
-        let k: uint = 0
-        while k < 8 {
-            c = (c & 1) != 0 ? 0xedb88320 ^ (c >> 1) : c >> 1
-            k++
-        }
-        t[i] = c
-        i++
-    }
-    i = 0
-    while i < 256 {
-        let c = t[i]
-        let s: uint = 1
-        while s < 8 {
-            c = t[c & 0xff] ^ (c >> 8)
-            t[s * 256 + i] = c
-            s++
-        }
-        i++
-    }
-    crc_tables = t
-    return t
-}
-
-fn crc32(data: local &[u8], crc: u32 (0)) u32 {
-    let t = crc_table()
-    let c = crc ^ 0xffffffff
-    let i: uint = 0
-    let n = data.length
-    while i + 8 <= n {
-        let a = c ^ (data[i].to(u32) | (data[i + 1].to(u32) << 8) | (data[i + 2].to(u32) << 16) | (data[i + 3].to(u32) << 24))
-        c = t[1792 + (a & 0xff)] ^ t[1536 + ((a >> 8) & 0xff)] ^ t[1280 + ((a >> 16) & 0xff)] ^ t[1024 + (a >> 24)] ^ t[768 + data[i + 4]] ^ t[512 + data[i + 5]] ^ t[256 + data[i + 6]] ^ t[data[i + 7]]
-        i += 8
-    }
-    while i < n {
-        c = t[(c ^ data[i]) & 0xff] ^ (c >> 8)
-        i++
-    }
-    return c ^ 0xffffffff
+    return fs.read_link(path) ! throw .io("Cannot read the symlink '" + path + "'")
 }

@@ -1,20 +1,23 @@
+use valk.io
 use valk.fs
 
 /// Extracts the ZIP or TAR archive at `path` into the directory `dir`, which is created when
 /// missing.
 ///
-/// The format is recognized by its contents, so a `.tar.gz` or `.tar.zst` needs no special
-/// name. Throws `unsafe_path` for an entry that would end up outside `dir`: an absolute name,
-/// a `..` component, a symlink or hard link that points out of `dir`, or a path through a
-/// symlink. A ZIP archive is checked before anything is written; a TAR archive is read as a
-/// stream, so the entries before an unsafe one are already written.
+/// The format is recognized by its contents (including self-extracting / prefixed ZIP
+/// archives, TAR, `.tar.gz`, and `.tar.zst`). Throws `unsafe_path` for an entry that would
+/// end up outside `dir`: an absolute name, a `..` component, a symlink or hard link that
+/// points out of `dir`, or a path through a symlink. A ZIP archive is checked before anything
+/// is written; a TAR archive is read as a stream, so the entries before an unsafe one are
+/// already written.
 ///
 /// Files get their mode without setuid, setgid, sticky and group or other write bits, and
-/// always owner read and write. Existing files are replaced.
-+ fn extract(path: String, dir: String) !Error {
+/// always owner read and write. See `ExtractOptions` for limits, `preserve_mtime`,
+/// `strip_components`, `overwrite`, link policies, and filtering.
++ fn extract(path: String, dir: String, options: ExtractOptions (ExtractOptions{})) !Error {
     if is_zip(path) !> {
         let zip = ZipReader.open(path) !>
-        zip.extract(dir) ! {
+        zip.extract(dir, options) ! {
             zip.close()
             throw E
         }
@@ -22,11 +25,35 @@ use valk.fs
         return
     }
     let tar = TarReader.open(path) !>
-    tar.extract(dir) ! {
+    tar.extract(dir, options) ! {
         tar.close()
         throw E
     }
     tar.close()
+}
+
+/// Lists all entries in the ZIP or TAR archive at `path`.
+///
+/// The format is recognized by its contents, matching `extract`.
++ fn list(path: String) Array[Entry] !Error {
+    if is_zip(path) !> {
+        let zip = ZipReader.open(path) !>
+        let entries = zip.entries
+        zip.close()
+        return entries
+    }
+    let tar = TarReader.open(path) !>
+    let entries = Array[Entry]{}
+    while true {
+        let entry = tar.next() ! {
+            tar.close()
+            throw E
+        }
+        if !isset(entry) : break
+        entries.append(entry)
+    }
+    tar.close()
+    return entries
 }
 
 /// Creates an archive at `path` with everything below the directory `dir`, named relative to
@@ -34,26 +61,90 @@ use valk.fs
 ///
 /// The format follows the extension: `.zip`, `.tar`, `.tar.gz` / `.tgz` for a gzip-compressed
 /// TAR, or `.tar.zst` / `.tzst` for a Zstandard-compressed TAR. Throws `unsupported` for any
-/// other extension. See `Writer.add_tree`.
-+ fn create(path: String, dir: String) !Error {
+/// other extension. Optional `options` and `filter` are forwarded to `Writer.add_tree`.
++ fn create(path: String, dir: String, options: Options (Options{}), filter: ?fn(String)(bool) (null)) !Error {
     let lower = path.lower()
     let writer: Writer = <{
         if lower.ends_with(".zip") : return ZipWriter.create(path) !>
         if lower.ends_with(".tar") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".tar.zst") || lower.ends_with(".tzst") : return TarWriter.create(path) !>
         throw .unsupported("Cannot tell the archive format of '" + path + "': use .zip, .tar, .tar.gz, .tgz, .tar.zst or .tzst")
     }
-    writer.add_tree(dir) !>
+    writer.add_tree(dir, "", options, filter) ! {
+        writer.close() _
+        throw E
+    }
     writer.close() !>
 }
 
-// ZIP files start with a local header, or an end record when empty
+// Detects ZIP archives by header magic, or by tail EOCD record for self-extracting / prefixed
+// ZIPs when the leading bytes are not a TAR or compressed TAR stream.
 fn is_zip(path: String) bool !Error {
-    let file = fs.stream(path) ! throw .io("Cannot open '" + path + "'")
-    let head = [u8]{ 0 x 4 }
-    let count = read_full(file, head) ! {
-        file.close() _
-        throw .io("Cannot read '" + path + "'")
+    let file_size = fs.size(path) ! throw .io("Cannot open '" + path + "'")
+    let fd = fs.open(path) ! throw .io("Cannot open '" + path + "'")
+    let head_len = file_size < 512 ? file_size : 512
+    let head = [u8]{ 0 x head_len }
+    let count: uint = 0
+    while count < head_len {
+        let n = io.read(fd, head.view(count, head_len - count), count) ! {
+            io.close(fd) _
+            throw .io("Cannot read '" + path + "'")
+        }
+        if n == 0 : break
+        count += n
     }
-    file.close() _
-    return count == 4 && head[0] == 'P' && head[1] == 'K' && (head[2] == 3 || head[2] == 5) && head[3] == head[2] + 1
+    let head_view = head.view(0, count)
+    // Fast path: standard ZIP local header or empty ZIP EOCD
+    if count >= 4 && head_view[0] == 'P' && head_view[1] == 'K' && (head_view[2] == 3 || head_view[2] == 5) && head_view[3] == head_view[2] + 1 {
+        io.close(fd) _
+        return true
+    }
+    // Compressed TAR streams (gzip, zstd, bzip2, xz)
+    if (count >= 2 && head_view[0] == 0x1f && head_view[1] == 0x8b)
+        || is_zstd(head_view)
+        || (count >= 3 && head_view.starts_with("BZh"))
+        || (count >= 6 && head_view.starts_with("\xfd7zXZ\x00")) {
+        io.close(fd) _
+        return false
+    }
+    // Uncompressed TAR: valid non-zero 512-byte header block
+    if count == 512 && !is_zero_block(head_view) {
+        let valid_tar = true
+        check_tar_header(head_view) ! valid_tar = false
+        if valid_tar {
+            io.close(fd) _
+            return false
+        }
+    }
+    // Fallback: check the file tail for a ZIP EOCD record (self-extracting / prefixed ZIP)
+    if file_size < 22 {
+        io.close(fd) _
+        return false
+    }
+    let tail_view: &[u8] = head_view
+    if file_size > count {
+        let tail_length = file_size < 65557 ? file_size : 65557
+        let tail_start = file_size - tail_length
+        let tail = [u8]{ 0 x tail_length }
+        let got: uint = 0
+        while got < tail_length {
+            let n = io.read(fd, tail.view(got, tail_length - got), tail_start + got) ! {
+                io.close(fd) _
+                throw .io("Cannot read '" + path + "'")
+            }
+            if n == 0 : break
+            got += n
+        }
+        tail_view = tail.view(0, got)
+    }
+    io.close(fd) _
+    if tail_view.length < 22 : return false
+    let at = tail_view.length - 22
+    while true {
+        if tail_view[at] == 0x50 && le32(tail_view, at) == SIG_EOCD && le16(tail_view, at + 20) <= tail_view.length - at - 22 {
+            return true
+        }
+        if at == 0 : break
+        at--
+    }
+    return false
 }

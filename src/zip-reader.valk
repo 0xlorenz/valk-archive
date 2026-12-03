@@ -11,11 +11,13 @@ value SIG_LOCATOR64 (0x07064b50)
 value SIG_DESCRIPTOR (0x08074b50)
 value MAX32 (0xffffffff)
 value MAX16 (0xffff)
+value ZIP_METHOD_STORED (0)
+value ZIP_METHOD_DEFLATE (8)
+value ZIP_METHOD_ZSTD (93)
+value ZIP_CHUNK (65536)
 
-fn copy_into(from: local &[u8], to: local mut &[u8]) {
-    @unsafe
-    let count = from.length < to.length ? from.length : to.length
-    mem.copy_bytes(from.data, to.data, count)
+fn is_supported_zip_method(method: uint) bool $inline {
+    return method == ZIP_METHOD_STORED || method == ZIP_METHOD_DEFLATE || method == ZIP_METHOD_ZSTD
 }
 
 // Random access to the bytes of an archive: an open file or memory
@@ -31,7 +33,7 @@ class ZipSource {
         let count = buf.length
         if count > this.size - offset : count = this.size - offset
         if this.in_memory {
-            copy_into(this.data.view(offset, count), buf)
+            mem.copy(this.data.view(offset, count), buf)
             return count
         }
         if !this.is_open : throw .io("The ZIP archive is closed")
@@ -45,8 +47,8 @@ class ZipSource {
     }
 
     fn read_exact(offset: uint, length: uint) &[u8] !Error {
+        if offset > this.size || length > this.size - offset : throw .format("The ZIP archive is truncated")
         if this.in_memory {
-            if offset > this.size || length > this.size - offset : throw .format("The ZIP archive is truncated")
             return this.data.view(offset, length)
         }
         let buf = [u8]{ 0 x length }
@@ -75,11 +77,12 @@ class SectionReader is io.Reader {
 /// Reads the contents of one ZIP entry; returned by `ZipReader.stream`.
 ///
 /// The CRC-32 and the size are checked when the end is reached: a mismatch, or data that is not
-/// valid deflate, throws `read`.
+/// valid compressed data, throws `read`.
 + class ZipEntryReader is io.Reader {
     - inner: io.Reader
     - expected_crc: u32
     - expected_size: uint
+    - max_size: uint (0)
     - crc: u32 (0)
     - total: uint (0)
     - done: bool (false)
@@ -98,26 +101,28 @@ class SectionReader is io.Reader {
             if this.crc != this.expected_crc : throw .checksum("The CRC-32 of the entry does not match")
             return 0
         }
+        if count > uint.$max - this.total : throw .format("The entry exceeds the maximum supported size")
         this.total += count
+        if this.max_size > 0 && this.total > this.max_size : throw .format("The entry exceeds the size limit of " + this.max_size + " bytes")
         if this.total > this.expected_size : throw .format("The entry holds more bytes than its size of " + this.expected_size)
-        this.crc = crc32(buf.view(0, count), this.crc)
+        this.crc = compress.crc32(buf.view(0, count), this.crc)
         return count
     }
 
-    fn copy_to(out: io.Writer) uint !Error {
+    fn copy_to(out: io.Writer, scratch: ?local mut &[u8] (null)) uint !Error {
         match out {
             ByteBuffer as buffer => {
                 let start = buffer.length
                 while true {
-                    buffer.reserve(65536)
-                    let count = this.read_checked(buffer.view_spare(65536)) !>
+                    buffer.reserve(ZIP_CHUNK)
+                    let count = this.read_checked(buffer.view_spare(ZIP_CHUNK)) !>
                     if count == 0 : break
                     buffer.skip(count)
                 }
                 return buffer.length - start
             }
             default => {
-                let chunk = [u8]{ 0 x 65536 }
+                let chunk = scratch ?? [u8]{ 0 x ZIP_CHUNK }
                 let total: uint = 0
                 while true {
                     let count = this.read_checked(chunk) !>
@@ -151,6 +156,8 @@ class SectionReader is io.Reader {
     - index: Map[uint] (.{})
     // Bytes before the archive, such as a self-extractor stub
     - base: uint (0)
+    // Reused transfer buffer for `read_into` and `extract`
+    - scratch: ?mut &[u8] (null)
 
     /// Opens the ZIP file at `path` and reads its central directory.
     ///
@@ -184,30 +191,101 @@ class SectionReader is io.Reader {
         return this.entries.get(index) !? null
     }
 
+    /// Returns whether the archive contains an entry with this name. A trailing `/` is ignored.
+    + fn has(name: String) bool {
+        return isset(this.find(name))
+    }
+
     /// Returns the contents of the entry with this name.
     ///
-    /// Throws `missing` when there is no such entry, `checksum` when the CRC-32 does not match
-    /// and `format` when the data is damaged. A symlink's contents are its target.
-    + fn read(name: String) String !Error {
+    /// `max_size` limits the uncompressed bytes returned (0 means unlimited). Throws `missing`
+    /// when there is no such entry, `checksum` when the CRC-32 does not match and `format`
+    /// when the data is damaged or exceeds `max_size`. A symlink's contents are its target.
+    + fn read(name: String, max_size: uint (0)) String !Error {
         let entry = this.get(name) !>
-        let out = ByteBuffer.new(entry.size + 1)
-        this.entry_reader(entry).copy_to(out) !>
+        if max_size > 0 && entry.raw_size > max_size {
+            throw .format("The entry '" + entry.name + "' exceeds the size limit of " + max_size + " bytes")
+        }
+        // Fast path for in-memory archives: avoid streaming wrapper overhead
+        if this.source.in_memory {
+            return this.read_in_memory(entry, max_size) !>
+        }
+        let out = ByteBuffer.new(initial_cap(entry.raw_size, max_size))
+        this.entry_reader(entry, max_size).copy_to(out) !>
         return out.to_string()
+    }
+
+    /// Reads the contents of the entry with this name directly into `out` and returns the
+    /// number of bytes written.
+    ///
+    /// Zero-allocation for stored entries, and reuses caller-provided storage for compressed
+    /// entries. Throws `format` if the entry does not fit in `out`, `missing` if not found,
+    /// and `checksum` if the CRC-32 does not match.
+    + fn read_in(name: String, out: local mut &[u8]) uint !Error {
+        let entry = this.get(name) !>
+        if entry.raw_size > out.length {
+            throw .format("The entry '" + entry.name + "' (" + entry.raw_size + " bytes) does not fit in the output buffer (" + out.length + " bytes)")
+        }
+        if this.source.in_memory && entry.method == ZIP_METHOD_STORED && (entry.flags & 1) == 0 {
+            let start = this.locate_data(entry) !>
+            if entry.compressed_size != entry.raw_size {
+                throw .format("The entry has " + entry.compressed_size + " bytes instead of " + entry.raw_size)
+            }
+            let raw = this.source.data.view(start, entry.compressed_size)
+            if compress.crc32(raw) != entry.crc : throw .checksum("The CRC-32 of the entry does not match")
+            mem.copy(raw, out)
+            return raw.length
+        }
+        let reader = this.entry_reader(entry, out.length) !>
+        let total: uint = 0
+        while total < out.length {
+            let count = reader.read_checked(out.view(total, out.length - total)) !>
+            if count == 0 : return total
+            total += count
+        }
+        // Buffer full: trigger EOF, size and CRC-32 verification
+        let probe = [u8]{ 0 x 1 }
+        let extra = reader.read_checked(probe) !>
+        if extra > 0 : throw .format("The entry '" + entry.name + "' does not fit in the output buffer")
+        return total
+    }
+
+    /// Returns a zero-copy byte slice of an in-memory stored entry, or `null` when the archive
+    /// is file-backed or the entry is compressed.
+    ///
+    /// The local header, size and CRC-32 are verified before returning the view. Throws
+    /// `missing` when not found, `unsupported` when encrypted, `format` when damaged and
+    /// `checksum` when the CRC-32 does not match.
+    + fn read_view(name: String) ?&[u8] !Error {
+        let entry = this.get(name) !>
+        if (entry.flags & 1) != 0 : throw .unsupported("The entry '" + entry.name + "' is encrypted")
+        if !this.source.in_memory || entry.method != ZIP_METHOD_STORED : return null
+        let start = this.locate_data(entry) !>
+        if entry.compressed_size != entry.raw_size {
+            throw .format("The entry has " + entry.compressed_size + " bytes instead of " + entry.raw_size)
+        }
+        let raw = this.source.data.view(start, entry.compressed_size)
+        if compress.crc32(raw) != entry.crc : throw .checksum("The CRC-32 of the entry does not match")
+        return raw
     }
 
     /// Writes the contents of the entry with this name to `out` and returns the bytes written.
     ///
-    /// The entry is read and written in pieces, so it never has to fit in memory. Throws as
-    /// `read` does, and `io` when `out` fails.
-    + fn read_into(name: String, out: io.Writer) uint !Error {
+    /// The entry is read and written in pieces, so it never has to fit in memory. `max_size`
+    /// limits the uncompressed bytes written (0 means unlimited). Throws as `read` does, and
+    /// `io` when `out` fails.
+    + fn read_into(name: String, out: io.Writer, max_size: uint (0)) uint !Error {
         let entry = this.get(name) !>
-        return this.entry_reader(entry).copy_to(out) !>
+        if max_size > 0 && entry.raw_size > max_size {
+            throw .format("The entry '" + entry.name + "' exceeds the size limit of " + max_size + " bytes")
+        }
+        return this.entry_reader(entry, max_size).copy_to(out, this.get_scratch()) !>
     }
 
     /// Returns an `io.Reader` over the contents of the entry with this name.
     ///
     /// Several entries can be streamed at the same time. Throws `missing` when there is no such
-    /// entry.
+    /// entry. A symlink's stream yields its target.
     + fn stream(name: String) ZipEntryReader !Error {
         let entry = this.get(name) !>
         return this.entry_reader(entry) !>
@@ -216,30 +294,95 @@ class SectionReader is io.Reader {
     /// Extracts every entry into the directory `dir`, which is created when missing.
     ///
     /// Throws `unsafe_path`, before anything is written, when an entry would end up outside
-    /// `dir`: an absolute name, a `..` component or a symlink that points out of it. See
-    /// `archive.extract`.
-    + fn extract(dir: String) !Error {
+    /// `dir`: an absolute name, a `..` component, a symlink chain that points out of it, or a
+    /// path through a symlink. See `archive.extract` and `ExtractOptions`.
+    + fn extract(dir: String, options: ExtractOptions (ExtractOptions{})) !Error {
+        // Pre-validate every entry before touching the filesystem
+        let seen: uint = 0
+        let planned_total: uint = 0
+        let all_symlinks = Map[String]{}
+        let all_paths = Array[String]{}
+        let filter = options.filter
         each this.entries as entry {
-            check_entry(entry) !>
-        }
-        let target = Extractor.new(dir) !>
-        each this.entries as entry {
+            seen++
+            if options.max_entries > 0 && seen > options.max_entries {
+                throw .format("The archive exceeds the limit of " + options.max_entries + " entries")
+            }
+            if isset(filter) && !filter(entry) : continue
+            if entry.kind == EntryKind.symlink && entry.link.length == 0 && entry.raw_size > 0 {
+                if (entry.flags & 1) != 0 : throw .unsupported("The entry '" + entry.name + "' is encrypted")
+                if !is_supported_zip_method(entry.method) : throw .unsupported("The entry '" + entry.name + "' uses compression method " + entry.method + "; only stored, deflate and zstd are supported")
+                throw .format("The symlink '" + entry.name + "' target is too large")
+            }
+            check_entry(entry, options) !>
+            let clean = strip_path(clean_name(entry.name), options.strip_components)
+            if options.strip_components > 0 && clean.length == 0 : continue
             if entry.kind == EntryKind.file {
-                let file = target.create_file(entry) !>
+                if options.max_file_size > 0 && entry.size > options.max_file_size {
+                    throw .format("The entry '" + entry.name + "' exceeds the file size limit of " + options.max_file_size + " bytes")
+                }
+                if options.max_total_size > 0 {
+                    if entry.size > options.max_total_size - planned_total {
+                        throw .format("Extracting '" + entry.name + "' exceeds the total size limit of " + options.max_total_size + " bytes")
+                    }
+                    planned_total += entry.size
+                }
+            }
+            if entry.kind == EntryKind.symlink {
+                all_symlinks.set(clean, entry.link)
+            }
+            if clean.length > 0 : all_paths.append(clean)
+        }
+        if all_symlinks.length > 0 {
+            each all_symlinks as link_target, link_name {
+                if !resolve_symlink_stays_inside(link_name, link_target, all_symlinks, null, null) {
+                    throw .unsafe_path("The symlink '" + link_name + "' points outside the directory, to '" + link_target + "'")
+                }
+            }
+            // Reject any entry whose parent path traverses a symlink in the archive
+            each all_paths as path_clean {
+                let parts = path_clean.split("/")
+                if parts.length < 2 : continue
+                let rel = ""
+                let i: uint = 0
+                while i + 1 < parts.length {
+                    rel = i == 0 ? parts[i] : rel + "/" + parts[i]
+                    if all_symlinks.has(rel) {
+                        throw .unsafe_path("Cannot extract '" + path_clean + "' through the symlink '" + rel + "'")
+                    }
+                    i++
+                }
+            }
+        }
+        let target = Extractor.new(dir, options) !>
+        let scratch = this.get_scratch()
+        each this.entries as entry {
+            let clean = target.accept(entry) !>
+            if !isset(clean) : continue
+            if entry.kind == EntryKind.file {
+                let file, path = target.create_file(entry, clean) !>
                 if !isset(file) : continue
-                let reader = this.entry_reader(entry) ! {
+                let lw = target.limited_writer(file, entry) ! {
                     file.close() _
                     throw E
                 }
-                reader.copy_to(file) ! {
+                let reader = this.entry_reader(entry, lw.has_limit ? lw.limit : 0) ! {
                     file.close() _
+                    throw E
+                }
+                let written = reader.copy_to(lw, scratch) ! {
+                    file.close() _
+                    if lw.exceeded : throw .format("Extracting '" + entry.name + "' exceeds the size limit")
                     throw E
                 }
                 file.close() ! throw .io("Cannot write '" + entry.name + "'")
+                target.record_written(written)
+                target.apply_mtime(path, entry.mtime)
                 continue
             }
-            target.add(entry) !>
+            target.add(entry, clean) !>
         }
+        target.finish()
     }
 
     /// Closes the file; a reader made by `from_bytes` has nothing to close.
@@ -251,23 +394,66 @@ class SectionReader is io.Reader {
         }
     }
 
+    fn get_scratch() mut &[u8] {
+        let buf = this.scratch
+        if isset(buf) : return buf
+        let made = [u8]{ 0 x ZIP_CHUNK }
+        this.scratch = made
+        return made
+    }
+
     fn get(name: String) Entry !Error {
         return this.find(name) ?! throw .missing("The archive has no entry '" + name + "'")
     }
 
-    fn entry_reader(entry: Entry) ZipEntryReader !Error {
-        if (entry.flags & 1) != 0 : throw .unsupported("The entry '" + entry.name + "' is encrypted")
-        if entry.method != 0 && entry.method != 8 : throw .unsupported("The entry '" + entry.name + "' uses compression method " + entry.method + "; only stored and deflate are supported")
+    fn locate_data(entry: Entry) uint !Error {
         let source = this.source
-        let offset = this.base + entry.header_offset
+        let offset = checked_add(this.base, entry.header_offset) ?! throw .format("The local header offset of '" + entry.name + "' overflows")
         let header = source.read_exact(offset, 30) !>
         if le32(header, 0) != SIG_LOCAL : throw .format("The local header of '" + entry.name + "' is missing")
-        let start = offset + 30 + le16(header, 26) + le16(header, 28)
+        let after_header = checked_add(offset, 30) ?! throw .format("The local header of '" + entry.name + "' runs past the end of the archive")
+        let after_name = checked_add(after_header, le16(header, 26)) ?! throw .format("The local header of '" + entry.name + "' runs past the end of the archive")
+        let start = checked_add(after_name, le16(header, 28)) ?! throw .format("The local header of '" + entry.name + "' runs past the end of the archive")
         if start > source.size || entry.compressed_size > source.size - start : throw .format("The data of '" + entry.name + "' runs past the end of the archive")
+        return start
+    }
+
+    fn read_in_memory(entry: Entry, max_size: uint) String !Error {
+        if (entry.flags & 1) != 0 : throw .unsupported("The entry '" + entry.name + "' is encrypted")
+        if !is_supported_zip_method(entry.method) : throw .unsupported("The entry '" + entry.name + "' uses compression method " + entry.method + "; only stored, deflate and zstd are supported")
+        let start = this.locate_data(entry) !>
+        let raw = this.source.data.view(start, entry.compressed_size)
+        if entry.method == ZIP_METHOD_STORED {
+            if raw.length != entry.raw_size : throw .format("The entry has " + raw.length + " bytes instead of " + entry.raw_size)
+            if compress.crc32(raw) != entry.crc : throw .checksum("The CRC-32 of the entry does not match")
+            return raw.to_string()
+        }
+        // Pass a non-zero cap to inflate/unzstd (0 means unlimited); 1 catches non-empty output when raw_size == 0
+        let limit = entry.raw_size == 0 ? 1 : entry.raw_size
+        if max_size > 0 && limit > max_size : limit = max_size
+        let data = entry.method == ZIP_METHOD_ZSTD ? (compress.unzstd(raw, limit) ! {
+            if E is .checksum : throw .checksum("The Zstandard checksum of the entry does not match")
+            if E is .too_large : throw .format("The entry holds more bytes than its size of " + entry.raw_size)
+            throw .format("The data of the entry is damaged")
+        }) : (compress.inflate(raw, limit) ! {
+            if E is .too_large : throw .format("The entry holds more bytes than its size of " + entry.raw_size)
+            throw .format("The data of the entry is damaged")
+        })
+        if data.length != entry.raw_size : throw .format("The entry has " + data.length + " bytes instead of " + entry.raw_size)
+        if compress.crc32(data) != entry.crc : throw .checksum("The CRC-32 of the entry does not match")
+        return data
+    }
+
+    fn entry_reader(entry: Entry, max_size: uint (0)) ZipEntryReader !Error {
+        if (entry.flags & 1) != 0 : throw .unsupported("The entry '" + entry.name + "' is encrypted")
+        if !is_supported_zip_method(entry.method) : throw .unsupported("The entry '" + entry.name + "' uses compression method " + entry.method + "; only stored, deflate and zstd are supported")
+        let start = this.locate_data(entry) !>
+        let source = this.source
         let inner: io.Reader = SectionReader { source: source, offset: start, remaining: entry.compressed_size }
         if source.in_memory : inner = ByteReader.new(source.data.view(start, entry.compressed_size))
-        if entry.method == 8 : inner = compress.Decompressor.new(inner, compress.Format.deflate)
-        return ZipEntryReader { inner: inner, expected_crc: entry.crc, expected_size: entry.size }
+        if entry.method == ZIP_METHOD_DEFLATE : inner = compress.Decompressor.new(inner, compress.Format.deflate)
+        else if entry.method == ZIP_METHOD_ZSTD : inner = compress.Decompressor.new(inner, compress.Format.zstd)
+        return ZipEntryReader { inner: inner, expected_crc: entry.crc, expected_size: entry.raw_size, max_size: max_size }
     }
 
     fn load() !Error {
@@ -281,7 +467,7 @@ class SectionReader is io.Reader {
         let at = tail_length - 22
         let found = false
         while true {
-            if tail[at] == 0x50 && le32(tail, at) == SIG_EOCD && at + 22 + le16(tail, at + 20) <= tail_length {
+            if tail[at] == 0x50 && le32(tail, at) == SIG_EOCD && le16(tail, at + 20) <= tail_length - at - 22 {
                 found = true
                 break
             }
@@ -289,59 +475,78 @@ class SectionReader is io.Reader {
             at--
         }
         if !found : throw .format("Not a ZIP archive: no end of central directory record")
+        let disk_num = le16(tail, at + 4)
+        let cd_disk = le16(tail, at + 6)
+        let disk_entries = le16(tail, at + 8)
         let count = le16(tail, at + 10)
         let cd_size = le32(tail, at + 12)
         let cd_offset = le32(tail, at + 16)
         this.comment = tail.view(at + 22, le16(tail, at + 20)).to_string()
         let end_start = tail_start + at
+        let has_zip64 = false
         if end_start >= 20 {
             let locator = source.read_exact(end_start - 20, 20) !>
             if le32(locator, 0) == SIG_LOCATOR64 {
+                has_zip64 = true
+                let loc_cd_disk = le32(locator, 4)
+                let loc_total_disks = le32(locator, 16)
+                if loc_cd_disk != 0 || loc_total_disks > 1 {
+                    throw .unsupported("Multi-disk and spanned ZIP archives are not supported")
+                }
                 let record_offset = le64(locator, 8)
-                let record = source.read_exact(record_offset, 56) !>
-                if le32(record, 0) != SIG_EOCD64 {
+                let record: &[u8] = source.read_exact(record_offset, 56) !? ""
+                if record.length < 56 || le32(record, 0) != SIG_EOCD64 {
                     // Data before the archive moved the record: look right before the locator
-                    record_offset = end_start - 20 - 56
+                    if end_start < 76 : throw .format("The ZIP64 end of central directory record is missing")
+                    record_offset = end_start - 76
                     record = source.read_exact(record_offset, 56) !>
                     if le32(record, 0) != SIG_EOCD64 : throw .format("The ZIP64 end of central directory record is missing")
                 }
+                let disk64 = le32(record, 16)
+                let cd_disk64 = le32(record, 20)
+                let disk_entries64 = le64(record, 24)
                 count = le64(record, 32)
+                if disk64 != 0 || cd_disk64 != 0 || disk_entries64 != count {
+                    throw .unsupported("Multi-disk and spanned ZIP archives are not supported")
+                }
                 cd_size = le64(record, 40)
                 cd_offset = le64(record, 48)
                 end_start = record_offset
             }
         }
-        if cd_offset + cd_size > end_start : throw .format("The central directory runs past its end record")
+        if !has_zip64 && (disk_num != 0 || cd_disk != 0 || disk_entries != count) {
+            throw .unsupported("Multi-disk and spanned ZIP archives are not supported")
+        }
+        if cd_size > end_start || cd_offset > end_start - cd_size : throw .format("The central directory runs past its end record")
         this.base = end_start - cd_size - cd_offset
         if count > cd_size / 46 : throw .format("The central directory is too small for " + count + " entries")
-        let cd = source.read_exact(this.base + cd_offset, cd_size) !>
+        let cd = source.read_exact(end_start - cd_size, cd_size) !>
         let entries = Array[Entry].new(count)
         let pos: uint = 0
         let i: uint = 0
         while i < count {
-            if pos + 46 > cd.length || le32(cd, pos) != SIG_CENTRAL : throw .format("The central directory is damaged")
+            if cd.length - pos < 46 || le32(cd, pos) != SIG_CENTRAL : throw .format("The central directory is damaged")
             let name_length = le16(cd, pos + 28)
             let extra_length = le16(cd, pos + 30)
             let comment_length = le16(cd, pos + 32)
-            let next = pos + 46 + name_length + extra_length + comment_length
-            if next > cd.length : throw .format("The central directory is damaged")
-            entries.append(this.parse_entry(cd, pos, name_length, extra_length) !>)
-            pos = next
+            let entry_len = 46 + name_length + extra_length + comment_length
+            if entry_len > cd.length - pos : throw .format("The central directory is damaged")
+            entries.append(this.parse_entry(cd, pos, name_length, extra_length, comment_length) !>)
+            pos += entry_len
             i++
         }
         this.entries = entries
         each entries as entry, index {
             this.index.set(entry.name, index)
-            if entry.kind == EntryKind.symlink && entry.compressed_size <= 65536 {
-                let out = ByteBuffer.new(entry.size + 1)
-                this.entry_reader(entry).copy_to(out) !>
+            if entry.kind == EntryKind.symlink && (entry.flags & 1) == 0 && is_supported_zip_method(entry.method) && entry.compressed_size <= 65536 && entry.raw_size <= 65536 {
+                let out = ByteBuffer.new(initial_cap(entry.raw_size, 65536))
+                this.entry_reader(entry, 65536).copy_to(out) !>
                 entry.link = out.to_string()
-                entry.size = 0
             }
         }
     }
 
-    fn parse_entry(cd: local &[u8], pos: uint, name_length: uint, extra_length: uint) Entry !Error {
+    fn parse_entry(cd: local &[u8], pos: uint, name_length: uint, extra_length: uint, comment_length: uint) Entry !Error {
         let made_by = le16(cd, pos + 4)
         let flags = le16(cd, pos + 8)
         let crc = le32(cd, pos + 16)
@@ -350,29 +555,30 @@ class SectionReader is io.Reader {
         let attributes = le32(cd, pos + 38)
         let offset = le32(cd, pos + 42)
         let raw_name = cd.view(pos + 46, name_length)
-        let name = (flags & 0x800) != 0 ? raw_name.to_string() : decode_cp437(raw_name)
+        let is_utf8 = (flags & 0x800) != 0
+        let name = is_utf8 ? raw_name.to_string() : decode_cp437(raw_name)
         let mtime = from_dos_time(le16(cd, pos + 14), le16(cd, pos + 12))
         // Extra fields
         let extra = cd.view(pos + 46 + name_length, extra_length)
         let at: uint = 0
-        while at + 4 <= extra.length {
+        while extra.length - at >= 4 {
             let id = le16(extra, at)
             let length = le16(extra, at + 2)
             let data_at = at + 4
-            if data_at + length > extra.length : break
+            if length > extra.length - data_at : break
             if id == 0x0001 {
                 // ZIP64: only the fields that overflowed, in this order
                 let k = data_at
                 let end = data_at + length
-                if size == MAX32 && k + 8 <= end {
+                if size == MAX32 && end - k >= 8 {
                     size = le64(extra, k)
                     k += 8
                 }
-                if compressed == MAX32 && k + 8 <= end {
+                if compressed == MAX32 && end - k >= 8 {
                     compressed = le64(extra, k)
                     k += 8
                 }
-                if offset == MAX32 && k + 8 <= end {
+                if offset == MAX32 && end - k >= 8 {
                     offset = le64(extra, k)
                     k += 8
                 }
@@ -382,36 +588,45 @@ class SectionReader is io.Reader {
                 mtime = value >= 0x80000000 ? value.to(int) - 0x100000000 : value.to(int)
             } else if id == 0x7075 && length >= 5 && extra[data_at] == 1 {
                 // Info-ZIP Unicode path, valid while it matches the name
-                if le32(extra, data_at + 1).to(u32) == crc32(raw_name) {
+                if le32(extra, data_at + 1).to(u32) == compress.crc32(raw_name) {
                     name = extra.view(data_at + 5, length - 5).to_string()
                 }
             }
             at = data_at + length
         }
+        let comment = ""
+        if comment_length > 0 {
+            let raw_comment = cd.view(pos + 46 + name_length + extra_length, comment_length)
+            comment = is_utf8 ? raw_comment.to_string() : decode_cp437(raw_comment)
+        }
+        if name.contains_byte('\\') : name = name.replace("\\", "/")
         let host = made_by >> 8
         let unix_mode = attributes >> 16
         let unix = (host == 3 || host == 19) && unix_mode != 0
         let kind = EntryKind.file
-        if name.ends_with("/") || name.ends_with("\\") || (host == 0 && (attributes & 0x10) != 0) {
+        if name.ends_with("/") || (host == 0 && (attributes & 0x10) != 0) {
             kind = EntryKind.directory
         } else if unix && (unix_mode & 0xf000) == 0xa000 {
             kind = EntryKind.symlink
         }
         let mode: u32 = unix ? (unix_mode & 0c7777).to(u32) : (kind == EntryKind.directory ? 0c755 : 0c644)
-        while name.ends_with("/") || name.ends_with("\\") {
+        while name.ends_with("/") {
             name = name.range(0, name.length - 1)
         }
+        let raw_size = kind == EntryKind.directory ? 0 : size
         return Entry {
             name: name
             kind: kind
-            size: kind == EntryKind.directory ? 0 : size
+            size: (kind == EntryKind.directory || kind == EntryKind.symlink) ? 0 : size
             mode: mode
             mtime: mtime
             compressed_size: compressed
+            comment: comment
             method: le16(cd, pos + 10)
             crc: crc.to(u32)
             flags: flags
             header_offset: offset
+            raw_size: raw_size
         }
     }
 }

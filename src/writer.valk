@@ -1,5 +1,6 @@
 use valk.io
 use valk.fs
+use valk.compress
 
 /// What `ZipWriter` and `TarWriter` have in common, for code that writes either format.
 + interface Writer {
@@ -17,16 +18,25 @@ use valk.fs
     /// Adds the file or directory at `path` under `name`, with its mode and modification time.
     ///
     /// A file is streamed from disk, so it never has to fit in memory. A directory is added
-    /// without its contents; `add_tree` adds those.
-    + fn add_file(path: String, name: String) !Error {
+    /// without its contents; `add_tree` adds those. Fields set on `options` (`compress`,
+    /// `level`, `compression`, `comment`, non-zero `mode`, non-null `mtime`) override the
+    /// defaults from disk.
+    + fn add_file(path: String, name: String, options: Options (Options{})) !Error {
         let info = fs.stat(path) ! throw .io("Cannot read '" + path + "'")
-        let options = Options { mode: info.permissions & 0c7777, mtime: (info.modified_time / 1000000000).to(int) }
+        let entry_options = Options {
+            mode: options.mode != 0 ? (options.mode & 0c7777) : (info.permissions & 0c7777)
+            mtime: options.mtime ?? (info.modified_time / 1000000000).to(int)
+            compress: options.compress
+            level: options.level
+            compression: options.compression
+            comment: options.comment
+        }
         if info.kind == fs.FileKind.directory {
-            this.add_dir(name, options) !>
+            this.add_dir(name, entry_options) !>
             return
         }
         let file = fs.stream(path) ! throw .io("Cannot open '" + path + "'")
-        this.add_from(name, file, info.size, options) ! {
+        this.add_from(name, file, info.size, entry_options) ! {
             file.close() _
             throw E
         }
@@ -36,24 +46,28 @@ use valk.fs
     /// Adds everything below the directory `dir`, with names relative to it after `prefix`.
     ///
     /// Entries are added in sorted order, directories included. Symlinks are stored as
-    /// symlinks, not followed; on Windows they are skipped.
+    /// symlinks, not followed; on Windows they are skipped. `options` controls compression and
+    /// optional `mode`/`mtime` overrides. When `filter` is provided, it receives each entry's
+    /// relative path (with `/` separators) and only entries returning `true` are added.
     ///
     /// ```valk
     /// zip.add_tree("public", "site/") ! panic(E.message)
     /// ```
-    + fn add_tree(dir: String, prefix: String ("")) !Error {
+    + fn add_tree(dir: String, prefix: String (""), options: Options (Options{}), filter: ?fn(String)(bool) (null)) !Error {
         let names = fs.files_in(dir, true, true, true, true) ! throw .io("Cannot list '" + dir + "'")
         names.sort()
         each names as rel {
+            let rel_norm = rel.replace("\\", "/")
+            if isset(filter) && !filter(rel_norm) : continue
             let path = fs.add(dir, rel)
-            let name = prefix + rel.replace("\\", "/")
+            let name = prefix + rel_norm
             if fs.is_symlink(path) {
                 #if OS != "win"
-                this.add_symlink(name, read_link(path) !>) !>
+                this.add_symlink(name, read_link(path) !>, options) !>
                 #end
                 continue
             }
-            this.add_file(path, name) !>
+            this.add_file(path, name, options) !>
         }
     }
 }
@@ -72,9 +86,9 @@ fn check_new_name(name: String) !Error {
     check_name(name) !>
 }
 
-// Copies exactly `size` bytes from `source` to `out`, and returns their CRC-32 when `crc` is set
-fn copy_exact(source: io.Reader, out: io.Writer, size: uint, crc: bool) u32 !Error {
-    let chunk = [u8]{ 0 x (size < 65536 ? (size == 0 ? 1 : size) : 65536) }
+// Copies exactly `size` bytes from `source` to `out` using a caller-supplied scratch buffer,
+// and returns their CRC-32 when `crc` is set.
+fn copy_exact_buf(source: io.Reader, out: io.Writer, size: uint, crc: bool, chunk: local mut &[u8]) u32 !Error {
     let left = size
     let sum: u32 = 0
     while left > 0 {
@@ -82,7 +96,7 @@ fn copy_exact(source: io.Reader, out: io.Writer, size: uint, crc: bool) u32 !Err
         let count = read_some(source, chunk.view(0, want)) !>
         if count == 0 : throw .io("The source ended after " + (size - left) + " of " + size + " bytes")
         let piece = chunk.view(0, count)
-        if crc : sum = crc32(piece, sum)
+        if crc : sum = compress.crc32(piece, sum)
         out.write(piece) ! throw .io("Writing the archive failed")
         left -= count
     }

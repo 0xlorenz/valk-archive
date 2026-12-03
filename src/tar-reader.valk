@@ -1,5 +1,6 @@
 use valk.io
 use valk.fs
+use valk.mem
 use valk.compress
 
 value TAR_CHUNK (65536)
@@ -18,7 +19,7 @@ class PrefixReader is io.Reader {
         if this.at < this.prefix.length {
             let count = this.prefix.length - this.at
             if count > buf.length : count = buf.length
-            copy_into(this.prefix.view(this.at, count), buf)
+            mem.copy(this.prefix.view(this.at, count), buf)
             this.at += count
             return count
         }
@@ -35,8 +36,165 @@ class BytesReader is io.Reader {
         if this.at >= this.data.length : return 0
         let count = this.data.length - this.at
         if count > buf.length : count = buf.length
-        copy_into(this.data.view(this.at, count), buf)
+        mem.copy(this.data.view(this.at, count), buf)
         this.at += count
+        return count
+    }
+}
+
+// O(1)-memory RFC 8878 Zstandard frame-boundary scanner.
+// Records the exact stream offset right after each frame's 4-byte XXH64 checksum so that a
+// streaming Decompressor error at that exact offset is classified as `checksum` vs `format`.
+class ZstdFrameTracker {
+    // 0: magic(4), 1: fhd(1), 2: skip_len(4), 3: skip_hdr, 4: blk_hdr(3),
+    // 5: skip_payload, 6: blk_data, 7: checksum(4), 9: invalid
+    state: uint (0)
+    offset: uint (0)
+    need: uint (4)
+    acc: uint (0)
+    acc_pos: uint (0)
+    has_checksum: bool (false)
+    last_block: bool (false)
+    checksum_ends: HashSet[uint] (.{})
+
+    fn feed(data: local &[u8]) {
+        let i: uint = 0
+        let n = data.length
+        while i < n && this.state != 9 {
+            let s = this.state
+            if s == 3 || s == 5 || s == 6 {
+                let left = n - i
+                let take = this.need < left ? this.need : left
+                i += take
+                this.offset += take
+                this.need -= take
+                if this.need > 0 : break
+                if s == 3 {
+                    this.enter_accum(4, 3)
+                } else if s == 5 {
+                    this.enter_accum(0, 4)
+                } else {
+                    this.finish_block()
+                }
+                continue
+            }
+            if s == 7 {
+                let left = n - i
+                let take = this.need < left ? this.need : left
+                i += take
+                this.offset += take
+                this.need -= take
+                if this.need > 0 : break
+                this.checksum_ends.add(this.offset)
+                this.enter_accum(0, 4)
+                continue
+            }
+            let b = data[i].to(uint)
+            i++
+            this.offset++
+            if s == 1 {
+                this.has_checksum = ((b >> 2) & 1) != 0
+                let single = ((b >> 5) & 1) != 0
+                if ((b >> 3) & 1) != 0 {
+                    this.state = 9
+                    break
+                }
+                let dict_flag = b & 3
+                let dict_bytes: uint = dict_flag == 3 ? 4 : dict_flag
+                let fcs_flag = (b >> 6) & 3
+                let fcs_bytes: uint = fcs_flag == 0 ? (single ? 1 : 0) : (fcs_flag == 1 ? 2 : (fcs_flag == 2 ? 4 : 8))
+                let skip = (single ? 0 : 1) + dict_bytes + fcs_bytes
+                if skip > 0 {
+                    this.state = 3
+                    this.need = skip
+                } else {
+                    this.enter_accum(4, 3)
+                }
+                continue
+            }
+            this.acc = this.acc | (b << (this.acc_pos * 8))
+            this.acc_pos++
+            if this.acc_pos < this.need : continue
+            let val = this.acc
+            if s == 0 {
+                if val == 0xfd2fb528 {
+                    this.state = 1
+                } else if val >= 0x184d2a50 && val <= 0x184d2a5f {
+                    this.enter_accum(2, 4)
+                } else {
+                    this.state = 9
+                }
+            } else if s == 2 {
+                if val > 0 {
+                    this.state = 5
+                    this.need = val
+                } else {
+                    this.enter_accum(0, 4)
+                }
+            } else if s == 4 {
+                this.last_block = (val & 1) != 0
+                let btype = (val >> 1) & 3
+                let bsize = val >> 3
+                if btype == 3 {
+                    this.state = 9
+                } else {
+                    let payload: uint = btype == 1 ? 1 : bsize
+                    if payload > 0 {
+                        this.state = 6
+                        this.need = payload
+                    } else {
+                        this.finish_block()
+                    }
+                }
+            }
+        }
+    }
+
+    fn enter_accum(next_state: uint, bytes: uint) {
+        this.state = next_state
+        this.need = bytes
+        this.acc = 0
+        this.acc_pos = 0
+    }
+
+    fn finish_block() {
+        if this.last_block {
+            if this.has_checksum {
+                this.state = 7
+                this.need = 4
+            } else {
+                this.enter_accum(0, 4)
+            }
+        } else {
+            this.enter_accum(4, 3)
+        }
+    }
+
+    fn prune_before(offset: uint) {
+        if this.checksum_ends.length <= 64 : return
+        let keep = HashSet[uint]{}
+        each this.checksum_ends as end_pos {
+            if end_pos >= offset : keep.add(end_pos)
+        }
+        this.checksum_ends = keep
+    }
+}
+
+// Wraps the compressed input under `Decompressor` to distinguish source I/O errors from
+// decompression format/checksum errors without buffering.
+class CheckedSource is io.Reader {
+    inner: io.Reader
+    failed: bool (false)
+    zstd_tracker: ?ZstdFrameTracker (null)
+
+    + fn read(buf: local mut &[u8]) uint !io.IoError {
+        let count = this.inner.read(buf) ! {
+            if E is .closed : return 0
+            this.failed = true
+            throw E
+        }
+        let tracker = this.zstd_tracker
+        if isset(tracker) && count > 0 : tracker.feed(buf.view(0, count))
         return count
     }
 }
@@ -44,9 +202,9 @@ class BytesReader is io.Reader {
 /// Reads a TAR archive entry by entry from any `io.Reader`, uncompressed, gzip-compressed or
 /// Zstandard-compressed.
 ///
-/// Uncompressed and `.tar.gz` archives hold only one chunk of the input in memory; `.tar.zst`
-/// archives are decompressed in memory up to `max_zstd_size`. Reads ustar, PAX (long names,
-/// large sizes, exact times) and GNU long names.
+/// Uncompressed, `.tar.gz` and `.tar.zst` archives all stream in O(1) memory; Zstandard
+/// archives also enforce `max_zstd_size` as they decompress. Reads ustar, PAX (long names,
+/// large sizes, exact times, global headers) and GNU long names.
 ///
 /// ```valk
 /// let tar = archive.TarReader.open("backup.tar.gz") ! panic(E.message)
@@ -64,6 +222,8 @@ class BytesReader is io.Reader {
     - file: ?fs.FileStream (null)
     - file_size: uint (0)
     - chunk: mut &[u8]
+    - header_buf: mut &[u8] ([u8]{ 0 x 512 })
+    - copy_buf: ?mut &[u8] (null)
     - pos: uint (0)
     - end: uint (0)
     - eof: bool (false)
@@ -75,13 +235,24 @@ class BytesReader is io.Reader {
     // Counts entries, so a stream of an earlier entry stops
     - generation: uint (0)
     - globals: Map[String] (.{})
+    // Compression tracking for accurate error classification and zstd size limits
+    - decompressor: ?compress.Decompressor (null)
+    - checked_source: ?CheckedSource (null)
+    - is_gzip: bool (false)
+    - is_zstd_stream: bool (false)
+    - zstd_decompressed: uint (0)
 
     /// Reads a TAR archive from `source`. Gzip and Zstandard data are recognized and
-    /// decompressed.
+    /// decompressed as they stream.
     ///
     /// bzip2 and xz are recognized too, and throw `unsupported` on the first `next`.
     + static fn new(source: io.Reader) TarReader {
         return TarReader { source: source, chunk: [u8]{ 0 x TAR_CHUNK } }
+    }
+
+    /// Reads a TAR archive that is in memory; the bytes are not copied.
+    + static fn from_bytes(data: &[u8]) TarReader {
+        return TarReader.new(BytesReader { data: data })
     }
 
     /// Opens the TAR file at `path`, which may be gzip-compressed (`.tar.gz`, `.tgz`) or
@@ -89,29 +260,32 @@ class BytesReader is io.Reader {
     ///
     /// The file closes when the last entry was read, or on `close`.
     + static fn open(path: String) TarReader !Error {
+        let size = fs.size(path) ! throw .io("Cannot open '" + path + "'")
         let file = fs.stream(path) ! throw .io("Cannot open '" + path + "'")
         let reader = TarReader.new(file)
         reader.file = file
-        reader.file_size = fs.size(path) ! throw .io("Cannot open '" + path + "'")
+        reader.file_size = size
         return reader
     }
 
     /// Returns the next entry, or `null` after the last one.
     ///
-    /// The contents of the entry can be read with `read`, `read_into` or `stream` until the
-    /// next call; what is left of them is skipped.
+    /// The contents of the entry can be read with `read`, `read_in`, `read_into` or `stream`
+    /// until the next call; what is left of them is skipped.
     + fn next() ?Entry !Error {
         if this.generation == 0 : this.detect() !>
         this.generation++
         this.current = null
         if this.finished : return null
-        this.skip(this.remaining + this.padding) !>
+        // Skip data and padding separately to avoid uint overflow near uint.$max
+        this.skip(this.remaining) !>
+        this.skip(this.padding) !>
         this.remaining = 0
         this.padding = 0
-        let pax = Map[String]{}
+        let pax: ?Map[String] = null
         let long_name: ?String = null
         let long_link: ?String = null
-        let header = [u8]{ 0 x 512 }
+        let header = this.header_buf
         while true {
             let got = this.fill(header) !>
             if got == 0 || is_zero_block(header) {
@@ -119,7 +293,7 @@ class BytesReader is io.Reader {
                 return null
             }
             if got < 512 : throw .format("The TAR archive ends inside a header")
-            this.check_header(header) !>
+            check_tar_header(header) !>
             let type = header[156]
             let size = parse_number(header, 124, 12) !>
             if type == 'x' || type == 'g' || type == 'L' || type == 'K' {
@@ -129,16 +303,26 @@ class BytesReader is io.Reader {
                     long_name = trim_nul(data)
                 } else if type == 'K' {
                     long_link = trim_nul(data)
+                } else if type == 'g' {
+                    parse_pax(data, this.globals, true) !>
                 } else {
-                    parse_pax(data, type == 'g' ? this.globals : pax) !>
+                    let entry_pax = pax
+                    if !isset(entry_pax) {
+                        entry_pax = Map[String]{}
+                        pax = entry_pax
+                    }
+                    parse_pax(data, entry_pax, false) !>
                 }
                 continue
             }
             let entry = this.make_entry(header, size, pax, long_name, long_link) !>
             // Links, directories, devices and FIFOs carry no data
             let has_data = type < '1' || type > '6'
-            let data_size = has_data ? size : 0
-            if !has_data : entry.size = 0
+            let data_size = has_data ? entry.size : 0
+            if !has_data {
+                entry.size = 0
+                entry.compressed_size = 0
+            }
             this.remaining = data_size
             this.padding = (512 - data_size % 512) % 512
             this.current = entry
@@ -147,14 +331,37 @@ class BytesReader is io.Reader {
     }
 
     /// Returns the contents of the current entry, or what is left of them.
-    + fn read() String !Error {
-        let out = ByteBuffer.new(this.remaining + 1)
-        this.read_into(out) !>
+    ///
+    /// `max_size` limits the bytes returned (0 means unlimited); throws `format` if exceeded.
+    + fn read(max_size: uint (0)) String !Error {
+        if max_size > 0 && this.remaining > max_size {
+            throw .format("The entry exceeds the size limit of " + max_size + " bytes")
+        }
+        let out = ByteBuffer.new(initial_cap(this.remaining, max_size))
+        this.read_into(out, max_size) !>
         return out.to_string()
     }
 
+    /// Reads the remaining contents of the current entry directly into `out` without
+    /// allocating an intermediate buffer, and returns the number of bytes written.
+    ///
+    /// Throws `format` if the remaining contents do not fit in `out`.
+    + fn read_in(out: local mut &[u8]) uint !Error {
+        if this.remaining > out.length {
+            throw .format("The entry (" + this.remaining + " bytes) does not fit in the output buffer (" + out.length + " bytes)")
+        }
+        let want = this.remaining
+        if want == 0 : return 0
+        return this.read_data(out.view(0, want)) !>
+    }
+
     /// Writes the contents of the current entry to `out` and returns the bytes written.
-    + fn read_into(out: io.Writer) uint !Error {
+    ///
+    /// `max_size` limits the bytes written (0 means unlimited); throws `format` if exceeded.
+    + fn read_into(out: io.Writer, max_size: uint (0)) uint !Error {
+        if max_size > 0 && this.remaining > max_size {
+            throw .format("The entry exceeds the size limit of " + max_size + " bytes")
+        }
         let total: uint = 0
         match out {
             ByteBuffer as buffer => {
@@ -167,7 +374,7 @@ class BytesReader is io.Reader {
                 }
             }
             default => {
-                let chunk = [u8]{ 0 x TAR_CHUNK }
+                let chunk = this.get_copy_buf()
                 while true {
                     let count = this.read_data(chunk) !>
                     if count == 0 : break
@@ -190,29 +397,42 @@ class BytesReader is io.Reader {
     ///
     /// Throws `unsafe_path` for an entry that would end up outside `dir`: an absolute name,
     /// a `..` component, or a symlink or hard link that points out of it. Entries before it are
-    /// already written then. Devices and FIFOs are skipped. See `archive.extract`.
-    + fn extract(dir: String) !Error {
-        let target = Extractor.new(dir) !>
+    /// already written then. Devices and FIFOs are skipped. See `archive.extract` and
+    /// `ExtractOptions`.
+    + fn extract(dir: String, options: ExtractOptions (ExtractOptions{})) !Error {
+        let target = Extractor.new(dir, options) !>
         while true {
             let entry = this.next() !>
             if !isset(entry) : break
+            let clean = target.accept(entry) !>
+            if !isset(clean) : continue
             if entry.kind == EntryKind.file {
-                let file = target.create_file(entry) !>
-                this.read_into(file) ! {
+                let file, path = target.create_file(entry, clean) !>
+                if !isset(file) : continue
+                let lw = target.limited_writer(file, entry) ! {
                     file.close() _
                     throw E
                 }
+                let written = this.read_into(lw, lw.has_limit ? lw.limit : 0) ! {
+                    file.close() _
+                    if lw.exceeded : throw .format("Extracting '" + entry.name + "' exceeds the size limit")
+                    throw E
+                }
                 file.close() ! throw .io("Cannot write '" + entry.name + "'")
+                target.record_written(written)
+                target.apply_mtime(path, entry.mtime)
                 continue
             }
-            target.add(entry) !>
+            target.add(entry, clean) !>
         }
+        target.finish()
     }
 
     /// Closes the file that `open` opened. A reader over another source leaves closing it to
     /// its owner.
     + fn close() {
         let file = this.file
+        this.file = null
         if isset(file) : file.close() _
         this.finished = true
     }
@@ -222,7 +442,16 @@ class BytesReader is io.Reader {
         this.remaining = 0
         this.padding = 0
         let file = this.file
+        this.file = null
         if isset(file) : file.close() _
+    }
+
+    fn get_copy_buf() mut &[u8] {
+        let buf = this.copy_buf
+        if isset(buf) : return buf
+        let made = [u8]{ 0 x TAR_CHUNK }
+        this.copy_buf = made
+        return made
     }
 
     // Recognizes compressed input by its first bytes
@@ -231,32 +460,23 @@ class BytesReader is io.Reader {
         let head = this.chunk.view(0, got)
         if got >= 2 && head[0] == 0x1f && head[1] == 0x8b {
             let prefix = head.to_string()
-            this.source = compress.Decompressor.new(PrefixReader { prefix: prefix, source: this.source }, compress.Format.gzip)
+            let checked = CheckedSource { inner: PrefixReader { prefix: prefix, source: this.source } }
+            let dec = compress.Decompressor.new(checked, compress.Format.gzip)
+            this.checked_source = checked
+            this.decompressor = dec
+            this.is_gzip = true
+            this.source = dec
             return
         }
         if is_zstd(head) {
-            let cap = this.file_size > got ? this.file_size : got
-            let compressed = ByteBuffer.new(cap)
-            compressed.write(head)
-            if got == 512 {
-                if this.max_zstd_size == 0 {
-                    io.copy(this.source, compressed) ! throw .io("Reading the TAR archive failed")
-                } else {
-                    let in_limit = this.max_zstd_size <= uint.$max / 2 ? this.max_zstd_size + this.max_zstd_size / 4 + 65536 : uint.$max
-                    let extra = in_limit > got ? in_limit - got : 0
-                    io.copy_n(this.source, compressed, extra) ! throw .io("Reading the TAR archive failed")
-                    let probe = [u8]{ 0 x 1 }
-                    let more = read_some(this.source, probe) ! throw .io("Reading the TAR archive failed")
-                    if more > 0 : throw .format("The Zstandard archive exceeds the size limit")
-                }
-            }
-            let raw = compress.unzstd(compressed, this.max_zstd_size) ! {
-                if E is .checksum : throw .checksum("The Zstandard checksum does not match")
-                if E is .too_large : throw .format("The Zstandard archive exceeds the size limit")
-                if E is .truncated : throw .format("The Zstandard archive ends early")
-                throw .format("The Zstandard archive is damaged")
-            }
-            this.source = BytesReader { data: raw }
+            let prefix = head.to_string()
+            let tracker = ZstdFrameTracker {}
+            let checked = CheckedSource { inner: PrefixReader { prefix: prefix, source: this.source }, zstd_tracker: tracker }
+            let dec = compress.Decompressor.new(checked, compress.Format.zstd)
+            this.checked_source = checked
+            this.decompressor = dec
+            this.is_zstd_stream = true
+            this.source = dec
             return
         }
         if got >= 3 && head.starts_with("BZh") : throw .unsupported("bzip2-compressed TAR archives are not supported")
@@ -287,7 +507,7 @@ class BytesReader is io.Reader {
             }
             let count = this.end - this.pos
             if count > buf.length - total : count = buf.length - total
-            copy_into(this.chunk.view(this.pos, count), buf.view(total, count))
+            mem.copy(this.chunk.view(this.pos, count), buf.view(total, count))
             this.pos += count
             total += count
         }
@@ -295,11 +515,45 @@ class BytesReader is io.Reader {
     }
 
     fn read_source(buf: local mut &[u8]) uint !Error {
+        let dec = this.decompressor
+        let consumed_before: uint = isset(dec) ? dec.consumed() : 0
         let count = this.source.read(buf) ! {
             if E is .closed : return 0
+            let checked = this.checked_source
+            if isset(checked) && !checked.failed {
+                if this.is_zstd_stream {
+                    let tracker = checked.zstd_tracker
+                    if isset(dec) && isset(tracker) {
+                        let consumed_after = dec.consumed()
+                        if consumed_after > consumed_before && tracker.checksum_ends.has(consumed_after) {
+                            throw .checksum("The Zstandard checksum does not match")
+                        }
+                    }
+                    throw .format("The Zstandard archive is damaged or ends early")
+                }
+                if this.is_gzip {
+                    throw .format("The gzip archive is damaged or ends early")
+                }
+            }
             throw .io("Reading the TAR archive failed")
         }
-        if count == 0 : this.eof = true
+        if count == 0 {
+            this.eof = true
+            return 0
+        }
+        if this.is_zstd_stream {
+            let checked = this.checked_source
+            if isset(checked) {
+                let tracker = checked.zstd_tracker
+                if isset(tracker) && isset(dec) : tracker.prune_before(dec.consumed())
+            }
+            if this.max_zstd_size > 0 {
+                if count > this.max_zstd_size - this.zstd_decompressed {
+                    throw .format("The Zstandard archive exceeds the size limit")
+                }
+                this.zstd_decompressed += count
+            }
+        }
         return count
     }
 
@@ -317,8 +571,13 @@ class BytesReader is io.Reader {
         if this.file_size > 0 {
             match source {
                 fs.FileStream as file => {
-                    if file.position + amount > this.file_size : throw .format("The TAR archive ends inside an entry")
-                    file.seek(amount.to(int), io.SeekFrom.current) ! throw .io("Reading the TAR archive failed")
+                    if file.position > this.file_size || amount > this.file_size - file.position : throw .format("The TAR archive ends inside an entry")
+                    let max_step = int.$max.to(uint)
+                    while amount > 0 {
+                        let step = amount > max_step ? max_step : amount
+                        file.seek(step.to(int), io.SeekFrom.current) ! throw .io("Reading the TAR archive failed")
+                        amount -= step
+                    }
                     return
                 }
                 default => {}
@@ -341,44 +600,59 @@ class BytesReader is io.Reader {
         return count
     }
 
+    // Reads PAX/GNU metadata in bounded chunks so a truncated header claiming 16 MiB does not
+    // preallocate 16 MiB up front
     fn read_meta(size: uint) String !Error {
-        let data = [u8]{ 0 x size }
-        if (this.fill(data) !>) != size : throw .format("The TAR archive ends inside a header")
-        this.skip((512 - size % 512) % 512) !>
-        return data.to_string()
-    }
-
-    fn check_header(header: local &[u8]) !Error {
-        let stored = parse_octal(header, 148, 8) ! throw .format("Not a TAR archive: the header checksum is not a number")
-        let unsigned: uint = 0
-        let signed: int = 0
-        each header as byte, i {
-            let b = (i >= 148 && i < 156) ? 32 : byte
-            unsigned += b
-            signed += b >= 128 ? b.to(int) - 256 : b.to(int)
+        let out = ByteBuffer.new(initial_cap(size, 65536))
+        let left = size
+        while left > 0 {
+            let want = left > TAR_CHUNK ? TAR_CHUNK : left
+            out.reserve(want)
+            let got = this.fill(out.view_spare(want)) !>
+            if got != want : throw .format("The TAR archive ends inside a header")
+            out.skip(got)
+            left -= got
         }
-        if stored != unsigned && stored.to(int) != signed : throw .checksum("The TAR header checksum does not match")
+        this.skip((512 - size % 512) % 512) !>
+        return out.to_string()
     }
 
-    fn make_entry(header: local &[u8], size: uint, pax: Map[String], long_name: ?String, long_link: ?String) Entry !Error {
+    fn make_entry(header: local &[u8], size: uint, pax: ?Map[String], long_name: ?String, long_link: ?String) Entry !Error {
         let type = header[156]
+        let is_ustar = header.equals_at(257, 5, "ustar")
         let name = long_name ?? field_string(header, 0, 100)
-        if !isset(long_name) && header.equals_at(257, 5, "ustar") {
+        if !isset(long_name) && is_ustar {
             let prefix = field_string(header, 345, 155)
             // GNU headers use this space for other fields
             if prefix.length > 0 && header[262] == 0 : name = prefix + "/" + name
         }
         let link = long_link ?? field_string(header, 157, 100)
         let mode = (parse_number(header, 100, 8) !>) & 0c7777
+        let uid = parse_number(header, 108, 8) !? 0
+        let gid = parse_number(header, 116, 8) !? 0
+        let uname = is_ustar ? field_string(header, 265, 32) : ""
+        let gname = is_ustar ? field_string(header, 297, 32) : ""
         let mtime_value = parse_time(header, 136, 12) !>
-        // PAX records override the header; per-entry ones override global ones
-        each this.globals as value, key {
-            if !pax.has(key) : pax.set(key, value)
+        // PAX records override the header; per-entry ones override global ones (and empty
+        // per-entry records cancel global overrides back to header defaults)
+        if isset(pax) || this.globals.length > 0 {
+            let p_path = pax_value(pax, this.globals, "path")
+            if isset(p_path) : name = p_path
+            let p_link = pax_value(pax, this.globals, "linkpath")
+            if isset(p_link) : link = p_link
+            let p_size = pax_value(pax, this.globals, "size")
+            if isset(p_size) : size = p_size.to_uint() ! throw .format("A PAX size is not a number")
+            let p_mtime = pax_value(pax, this.globals, "mtime")
+            if isset(p_mtime) : mtime_value = parse_pax_time(p_mtime) !>
+            let p_uid = pax_value(pax, this.globals, "uid")
+            if isset(p_uid) : uid = p_uid.to_uint() !? uid
+            let p_gid = pax_value(pax, this.globals, "gid")
+            if isset(p_gid) : gid = p_gid.to_uint() !? gid
+            let p_uname = pax_value(pax, this.globals, "uname")
+            if isset(p_uname) : uname = p_uname
+            let p_gname = pax_value(pax, this.globals, "gname")
+            if isset(p_gname) : gname = p_gname
         }
-        if pax.has("path") : name = pax.get("path") !? name
-        if pax.has("linkpath") : link = pax.get("linkpath") !? link
-        if pax.has("size") : size = (pax.get("size") !? "").to_uint() ! throw .format("A PAX size is not a number")
-        if pax.has("mtime") : mtime_value = parse_pax_time(pax.get("mtime") !? "0") !>
         let kind = EntryKind.other
         if type == '0' || type == 0 || type == '7' {
             kind = name.ends_with("/") ? EntryKind.directory : EntryKind.file
@@ -400,6 +674,10 @@ class BytesReader is io.Reader {
             mtime: mtime_value
             link: kind == EntryKind.symlink || kind == EntryKind.hardlink ? link : ""
             compressed_size: size
+            uid: uid
+            gid: gid
+            uname: uname
+            gname: gname
         }
     }
 }
@@ -414,6 +692,30 @@ class BytesReader is io.Reader {
         if this.generation != this.tar.generation : return 0
         return this.tar.read_data(buf) ! throw .read
     }
+}
+
+fn check_tar_header(header: local &[u8]) !Error {
+    let stored = parse_octal(header, 148, 8) ! throw .format("Not a TAR archive: the header checksum is not a number")
+    let unsigned: uint = 0
+    let signed: int = 0
+    each header as byte, i {
+        let b = (i >= 148 && i < 156) ? 32 : byte
+        unsigned += b
+        signed += b >= 128 ? b.to(int) - 256 : b.to(int)
+    }
+    if stored != unsigned && stored.to(int) != signed : throw .checksum("The TAR header checksum does not match")
+}
+
+fn pax_value(pax: ?Map[String], globals: Map[String], key: String) ?String {
+    if isset(pax) && pax.has(key) {
+        let v = pax.get(key) !? ""
+        return v.length > 0 ? v : null
+    }
+    if globals.has(key) {
+        let v = globals.get(key) !? ""
+        return v.length > 0 ? v : null
+    }
+    return null
 }
 
 fn is_zstd(head: local &[u8]) bool {
@@ -461,7 +763,7 @@ fn parse_octal(header: local &[u8], at: uint, length: uint) uint !Error {
 fn parse_number(header: local &[u8], at: uint, length: uint) uint !Error {
     let first = header[at]
     if (first & 0x80) == 0 : return parse_octal(header, at, length) !>
-    if first == 0xff : return 0
+    if first == 0xff : throw .format("A TAR header number is negative")
     let value: uint = (first & 0x7f).to(uint)
     let i: uint = 1
     while i < length {
@@ -485,18 +787,26 @@ fn parse_time(header: local &[u8], at: uint, length: uint) int !Error {
 }
 
 // PAX records: "<length> <key>=<value>\n"
-fn parse_pax(data: String, into: Map[String]) !Error {
+fn parse_pax(data: String, into: Map[String], is_global: bool) !Error {
     let at: uint = 0
     while at < data.length {
         let space = data.index_of_byte(' ', at) ! throw .format("A PAX record is damaged")
         let length = data.range(at, space - at).to_uint() ! throw .format("A PAX record length is not a number")
-        if length == 0 || at + length > data.length || data[at + length - 1] != '\n' : throw .format("A PAX record is damaged")
-        let record = data.range(space + 1, at + length - space - 2)
+        let prefix_len = space - at + 1
+        if length < prefix_len + 2 || length > data.length - at : throw .format("A PAX record is damaged")
+        let end = at + length
+        if data[end - 1] != '\n' : throw .format("A PAX record is damaged")
+        let record = data.range(space + 1, end - space - 2)
         let eq = record.index_of_byte('=') ! throw .format("A PAX record has no '='")
+        if eq == 0 : throw .format("A PAX record has an empty key")
         let key = record.range(0, eq)
         let value = record.range(eq + 1, record.length - eq - 1)
-        into.set(key, value)
-        at += length
+        if is_global && value.length == 0 {
+            into.remove(key)
+        } else {
+            into.set(key, value)
+        }
+        at = end
     }
 }
 
@@ -506,6 +816,7 @@ fn parse_pax_time(text: String) int !Error {
     let digits = negative ? text.range(1, text.length - 1) : text
     let dot = digits.index_of_byte('.') !? digits.length
     let seconds = digits.range(0, dot).to_uint() ! throw .format("A PAX time is not a number")
+    if seconds > int.$max.to(uint) : throw .format("A PAX time is out of range")
     let value = seconds.to(int)
     if negative {
         value = -value

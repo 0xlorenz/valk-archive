@@ -1,0 +1,663 @@
+use archive
+use valk.io
+use valk.fs
+use valk.compress
+use valk.core
+
+// Builds a raw 512-byte TAR header block with valid checksum
+fn make_tar_header(name: String, type: u8, size: uint, link: String (""), uid: uint (0), gid: uint (0), uname: String (""), gname: String ("")) mut &[u8] {
+    let block = [u8]{ 0 x 512 }
+    let put = fn(at: uint, text: String) {
+        each text as byte, i : block[at + i] = byte
+    }
+    let put_oct = fn(at: uint, width: uint, val: uint) {
+        let s = val.to_base(8).pad_left(width - 1, '0')
+        each s as byte, i : block[at + i] = byte
+        block[at + width - 1] = 0
+    }
+    put(0, name)
+    put_oct(100, 8, 0c644)
+    put_oct(108, 8, uid)
+    put_oct(116, 8, gid)
+    put_oct(124, 12, size)
+    put_oct(136, 12, 1700000000)
+    block[156] = type
+    put(157, link)
+    put(257, "ustar")
+    block[263] = '0'
+    block[264] = '0'
+    put(265, uname)
+    put(297, gname)
+    put(148, "        ")
+    let sum: uint = 0
+    each block as byte : sum += byte
+    put_oct(148, 7, sum)
+    return block
+}
+
+fn finish_tar_header_checksum(block: local mut &[u8]) {
+    let i: uint = 148
+    while i < 156 {
+        block[i] = ' '
+        i++
+    }
+    let sum: uint = 0
+    each block as byte : sum += byte
+    let s = sum.to_base(8).pad_left(6, '0')
+    each s as byte, idx : block[148 + idx] = byte
+    block[154] = 0
+}
+
+fn pad512(out: ByteBuffer, len: uint) {
+    let p = (512 - len % 512) % 512
+    if p > 0 : out.write([u8]{ 0 x p })
+}
+
+fn pax_record(key: String, value: String) String {
+    let base = key.length + value.length + 3
+    let len = base + base.to(String).length
+    if len.to(String).length + base != len : len = base + len.to(String).length
+    return len.to(String) + " " + key + "=" + value + "\n"
+}
+
+test "TAR PAX size override and metadata fields" {
+    let payload = "hello from pax sized entry!\n".repeat(40)
+    let pax_data = pax_record("size", payload.length.to(String))
+        + pax_record("uid", "1234")
+        + pax_record("gid", "5678")
+        + pax_record("uname", "alice")
+        + pax_record("gname", "devs")
+    let out = ByteBuffer.new()
+    // PAX extended header
+    out.write(make_tar_header("././@PaxHeader", 'x', pax_data.length))
+    out.write(pax_data)
+    pad512(out, pax_data.length)
+    // Main file header deliberately has octal size = 0 (as for >= 8 GiB or PAX-sized entries)
+    out.write(make_tar_header("pax-file.txt", '0', 0))
+    out.write(payload)
+    pad512(out, payload.length)
+    // Second entry to verify stream alignment after PAX-sized entry
+    out.write(make_tar_header("after.txt", '0', 5, "", 42, 99, "bob", "staff"))
+    out.write("after")
+    pad512(out, 5)
+    out.write([u8]{ 0 x 1024 })
+
+    let tar = archive.TarReader.from_bytes(out.to_string())
+    let e1 = tar.next() !! ?! panic("missing e1")
+    assert(e1.name == "pax-file.txt")
+    assert(e1.size == payload.length)
+    assert(e1.uid == 1234 && e1.gid == 5678)
+    assert(e1.uname == "alice" && e1.gname == "devs")
+    assert(tar.read() !! == payload)
+
+    let e2 = tar.next() !! ?! panic("missing e2")
+    assert(e2.name == "after.txt")
+    assert(e2.size == 5)
+    assert(e2.uid == 42 && e2.gid == 99)
+    assert(e2.uname == "bob" && e2.gname == "staff")
+    assert(tar.read() !! == "after")
+    assert(!isset(tar.next() !!))
+}
+
+test "TAR PAX global deletion and malformed lengths" {
+    let out = ByteBuffer.new()
+    // Global PAX sets path and uname
+    let g1 = pax_record("uname", "globaluser")
+    out.write(make_tar_header("pax_global", 'g', g1.length))
+    out.write(g1)
+    pad512(out, g1.length)
+    out.write(make_tar_header("first.txt", '0', 1, "", 0, 0, "hdruser", ""))
+    out.write("1")
+    pad512(out, 1)
+    // Empty global value deletes "uname" from globals per POSIX.1-2001
+    let g2 = pax_record("uname", "")
+    out.write(make_tar_header("pax_global2", 'g', g2.length))
+    out.write(g2)
+    pad512(out, g2.length)
+    out.write(make_tar_header("second.txt", '0', 1, "", 0, 0, "hdruser", ""))
+    out.write("2")
+    pad512(out, 1)
+    out.write([u8]{ 0 x 1024 })
+
+    let tar = archive.TarReader.from_bytes(out.to_string())
+    let e1 = tar.next() !! ?! panic("missing e1")
+    assert(e1.uname == "globaluser")
+    let e2 = tar.next() !! ?! panic("missing e2")
+    assert(e2.uname == "hdruser")
+
+    // Malformed PAX records must throw .format without underflow/overflow
+    each Array[String]{ "2 =\n", "0 a=b\n", "4 =\n", "9999999999999999999 a=b\n", "18446744073709551615 a=b\n", "6 abcd\n" } as bad_pax {
+        let bad = ByteBuffer.new()
+        bad.write(make_tar_header("././@PaxHeader", 'x', bad_pax.length))
+        bad.write(bad_pax)
+        pad512(bad, bad_pax.length)
+        bad.write(make_tar_header("a.txt", '0', 0))
+        bad.write([u8]{ 0 x 1024 })
+        let failed = false
+        archive.TarReader.from_bytes(bad.to_string()).next() ! failed = E is .format
+        assert(failed)
+    }
+
+    // Negative base-256 size (first byte == 0xff) throws .format
+    let neg = make_tar_header("neg.txt", '0', 0)
+    neg[124] = 0xff
+    neg[135] = 0xff
+    finish_tar_header_checksum(neg)
+    let neg_buf = ByteBuffer.new()
+    neg_buf.write(neg)
+    neg_buf.write([u8]{ 0 x 1024 })
+    let neg_failed = false
+    archive.TarReader.from_bytes(neg_buf.to_string()).next() ! neg_failed = E is .format
+    assert(neg_failed)
+
+    // Truncated gzip stream maps to .format (not .io)
+    let raw = tar_of(false, fn(t: archive.TarWriter) !archive.Error {
+        t.add("a.txt", sample_text(3000)) !>
+    })
+    let gz = compress.gzip(raw)
+    let gz_failed = false
+    tar_entries(gz.range(0, gz.length / 2)) ! gz_failed = E is .format
+    assert(gz_failed)
+}
+
+test "ZIP symlink read, stream, read_in, read_view, and unsupported listing" {
+    let data = zip_of(fn(zip: archive.ZipWriter) !archive.Error {
+        zip.add("target.txt", "hello") !>
+        zip.add_symlink("link", "target.txt") !>
+    })
+    let zip = archive.ZipReader.from_bytes(data) !!
+    let link = zip.find("link") ?! panic("missing link")
+    assert(link.is_symlink())
+    assert(!link.is_file() && !link.is_dir() && !link.is_hardlink())
+    assert(link.size == 0)
+    assert(link.link == "target.txt")
+    assert(zip.has("link") && zip.has("target.txt") && !zip.has("missing"))
+    // read, read_into, read_in, read_view, stream all return the symlink target
+    assert(zip.read("link") !! == "target.txt")
+    let out = ByteBuffer.new()
+    assert(zip.read_into("link", out) !! == 10)
+    assert(out.to_string() == "target.txt")
+    let buf = [u8]{ 0 x 32 }
+    assert(zip.read_in("link", buf) !! == 10)
+    assert(buf.view(0, 10).to_string() == "target.txt")
+    let view = zip.read_view("link") !! ?! panic("expected view for stored symlink")
+    assert(view.to_string() == "target.txt")
+    assert(io.read_all(zip.stream("link") !!) !! == "target.txt")
+
+    // Encrypted symlink in central directory does not fail ZipReader.from_bytes() listing
+    let enc = ByteBuffer.new()
+    enc.write(data)
+    // Locate central directory header for "link" and set encrypted bit (flag 0x01)
+    let cd_pos = data.index_of("\x50\x4b\x01\x02", 0) !!
+    let cd2 = data.index_of("\x50\x4b\x01\x02", cd_pos + 4) !!
+    enc[cd2 + 8] = enc[cd2 + 8] | 1
+    let enc_zip = archive.ZipReader.from_bytes(enc.to_string()) !!
+    assert(enc_zip.entries.length == 2)
+    let enc_read_failed = false
+    enc_zip.read("link") ! enc_read_failed = E is .unsupported
+    assert(enc_read_failed)
+}
+
+test "ZIP performance APIs, Zstd method 93, open_entry, comments, negative mtime, backslashes" {
+    let text = sample_text(120000, 11)
+    let out = ByteBuffer.new()
+    let zip = archive.ZipWriter.new(out)
+    zip.add("stored.txt", "hello world", archive.Options { compress: false, comment: "stored note", mtime: -1000 }) !!
+    zip.add("deflated.txt", text, archive.Options { level: 6, comment: "deflated café" }) !!
+    zip.add("zstd.txt", text, archive.Options { compression: archive.Compression.zstd, level: 3 }) !!
+    // Streaming unknown-size entry (deflate, stored, zstd, empty)
+    let w1 = zip.open_entry("stream-deflate.txt") !!
+    w1.write(text.range(0, 50000)) !!
+    w1.write(text.range(50000, text.length - 50000)) !!
+    // Writing another entry while open must fail
+    let busy_failed = false
+    zip.add("nope.txt", "x") ! busy_failed = E is .io
+    assert(busy_failed)
+    let close_busy_failed = false
+    zip.close() ! close_busy_failed = E is .io
+    assert(close_busy_failed)
+    w1.close() !!
+
+    let w2 = zip.open_entry("stream-stored.txt", archive.Options { compress: false }) !!
+    w2.write("abc") !!
+    w2.write("def") !!
+    w2.close() !!
+
+    let w3 = zip.open_entry("stream-zstd.txt", archive.Options { compression: archive.Compression.zstd, level: 3 }) !!
+    w3.write(text) !!
+    w3.close() !!
+
+    let w4 = zip.open_entry("stream-empty.txt") !!
+    w4.close() !!
+
+    zip.close() !!
+    let raw_zip = out.to_string()
+
+    let reader = archive.ZipReader.from_bytes(raw_zip) !!
+    assert(reader.read("stored.txt") !! == "hello world")
+    assert(reader.read("deflated.txt") !! == text)
+    assert(reader.read("zstd.txt") !! == text)
+    assert(reader.read("stream-deflate.txt") !! == text)
+    assert(reader.read("stream-stored.txt") !! == "abcdef")
+    assert(reader.read("stream-zstd.txt") !! == text)
+    assert(reader.read("stream-empty.txt") !! == "")
+
+    let e_stored = reader.find("stored.txt") ?! panic("missing")
+    assert(e_stored.comment == "stored note")
+    assert(e_stored.mtime == -1000)
+    let e_defl = reader.find("deflated.txt") ?! panic("missing")
+    assert(e_defl.comment == "deflated café")
+    let e_zstd = reader.find("zstd.txt") ?! panic("missing")
+    assert(e_zstd.compressed_size < text.length / 2)
+
+    // Zero-copy read_view returns slice for in-memory stored, null for compressed
+    let v_stored = reader.read_view("stored.txt") !! ?! panic("expected view")
+    assert(v_stored.to_string() == "hello world")
+    assert(!isset(reader.read_view("deflated.txt") !!))
+    assert(!isset(reader.read_view("zstd.txt") !!))
+
+    // Buffer-reusing read_in
+    let small_buf = [u8]{ 0 x 5 }
+    let too_small = false
+    reader.read_in("stored.txt", small_buf) ! too_small = E is .format
+    assert(too_small)
+    let big_buf = [u8]{ 0 x text.length }
+    assert(reader.read_in("zstd.txt", big_buf) !! == text.length)
+    assert(big_buf.to_string() == text)
+    assert(reader.read_in("deflated.txt", big_buf) !! == text.length)
+    assert(big_buf.to_string() == text)
+    assert(reader.read_in("stored.txt", big_buf) !! == 11)
+    assert(big_buf.view(0, 11).to_string() == "hello world")
+
+    // Streaming read of zstd entry
+    assert(io.read_all(reader.stream("zstd.txt") !!) !! == text)
+
+    // Also test file-backed ZipReader (zstd, read_in, read_view returns null)
+    let root = temp_dir("zip-perf")
+    let zip_path = root + "/perf.zip"
+    fs.write(zip_path, raw_zip) !!
+    let fz = archive.ZipReader.open(zip_path) !!
+    assert(!isset(fz.read_view("stored.txt") !!))
+    assert(fz.read("zstd.txt") !! == text)
+    assert(fz.read_in("zstd.txt", big_buf) !! == text.length)
+    assert(big_buf.to_string() == text)
+    fz.close()
+
+    // Cross-check open_entry (deflate + stored) with Python zipfile when available
+    #if OS != "win"
+    let has_py, _ = core.exec("command -v python3")
+    if has_py == 0 {
+        let py_zip = root + "/open-entry.zip"
+        let zw = archive.ZipWriter.create(py_zip) !!
+        let ew = zw.open_entry("hello.txt") !!
+        ew.write("streamed hello") !!
+        ew.close() !!
+        zw.close() !!
+        let rc, py_out = core.exec("python3 -c \"import zipfile; z=zipfile.ZipFile('" + py_zip + "'); assert z.read('hello.txt')==b'streamed hello'\"")
+        if rc != 0 : println("python zipfile check failed: " + py_out)
+        assert(rc == 0)
+    }
+    #end
+
+    // Backslash normalization in Windows-created ZIP names
+    let win_zip = zip_of(fn(w: archive.ZipWriter) !archive.Error {
+        w.add("dir/sub/file.txt", "win") !>
+    })
+    let patched = ByteBuffer.new()
+    patched.write(win_zip)
+    // Replace '/' with '\' in the central directory entry name
+    let cd_idx = win_zip.index_of("dir/sub/file.txt", 30) !!
+    patched[cd_idx + 3] = '\\'
+    patched[cd_idx + 7] = '\\'
+    let wz = archive.ZipReader.from_bytes(patched.to_string()) !!
+    assert(wz.entries[0].name == "dir/sub/file.txt")
+    assert(wz.read("dir/sub/file.txt") !! == "win")
+}
+
+test "ZIP safety limits, >64 KiB names, multi-disk, and ZIP64 arithmetic" {
+    // >64 KiB name refused
+    let zw = archive.ZipWriter.new(ByteBuffer.new())
+    let long_failed = false
+    zw.add("a".repeat(70000), "x") ! long_failed = E is .format
+    assert(long_failed)
+
+    // max_size limit on ZipReader.read / read_into
+    let data = zip_of(fn(w: archive.ZipWriter) !archive.Error {
+        w.add("big.txt", "A".repeat(10000)) !>
+    })
+    let zip = archive.ZipReader.from_bytes(data) !!
+    let lim_read = false
+    zip.read("big.txt", 100) ! lim_read = E is .format
+    assert(lim_read)
+    let lim_into = false
+    zip.read_into("big.txt", ByteBuffer.new(), 100) ! lim_into = E is .format
+    assert(lim_into)
+    assert((zip.read("big.txt", 10000) !!).length == 10000)
+
+    // Multi-disk EOCD rejected with .unsupported
+    let md = ByteBuffer.new()
+    md.write(data)
+    let eocd_at = data.length - 22
+    md[eocd_at + 4] = 1 // disk_num = 1
+    let md_failed = false
+    archive.ZipReader.from_bytes(md.to_string()) ! md_failed = E is .unsupported
+    assert(md_failed)
+
+    // Crafted ZIP64 locator with end_start < 76 (must not underflow uint)
+    let tiny64 = ByteBuffer.new()
+    // 20-byte ZIP64 locator + 22-byte EOCD = 42 bytes (< 76)
+    tiny64.write_u32_le(0x07064b50) // SIG_LOCATOR64
+    tiny64.write_u32_le(0)
+    tiny64.write_u64_le(0xffffffffffffffff) // overflowing record_offset
+    tiny64.write_u32_le(1)
+    tiny64.write_u32_le(0x06054b50) // SIG_EOCD
+    tiny64.write([u8]{ 0 x 18 })
+    let t64_failed = false
+    archive.ZipReader.from_bytes(tiny64.to_string()) ! t64_failed = E is .format
+    assert(t64_failed)
+
+    // Crafted central directory claiming huge uncompressed size (4 GiB - 1) on tiny file: no OOM
+    let root = temp_dir("zip-oom")
+    let oom_buf = ByteBuffer.new()
+    oom_buf.write(data)
+    let cd_at = data.index_of("\x50\x4b\x01\x02", 0) !!
+    // Set uncompressed size to 0xfffffffe (4 GiB)
+    oom_buf[cd_at + 24] = 0xfe
+    oom_buf[cd_at + 25] = 0xff
+    oom_buf[cd_at + 26] = 0xff
+    oom_buf[cd_at + 27] = 0xff
+    let oom_path = root + "/huge-claim.zip"
+    fs.write(oom_path, oom_buf.to_string()) !!
+    let oom_zip = archive.ZipReader.open(oom_path) !!
+    let oom_failed = false
+    oom_zip.read("big.txt") ! oom_failed = E is .format
+    assert(oom_failed)
+    oom_zip.close()
+
+    // Crafted deflated symlink bomb (> 64 KiB uncompressed, tiny compressed) does not OOM on open/from_bytes
+    let sym_bomb_target = "a".repeat(200000)
+    let sym_base = zip_of(fn(w: archive.ZipWriter) !archive.Error {
+        w.add("s", sym_bomb_target) !>
+    })
+    let sym_patched = ByteBuffer.new()
+    sym_patched.write(sym_base)
+    let scd = sym_base.index_of("\x50\x4b\x01\x02", 0) !!
+    // Set Unix symlink mode (0120777 = 0xa1ff) in external file attributes (offset 38..42)
+    sym_patched[scd + 40] = 0xff
+    sym_patched[scd + 41] = 0xa1
+    // Listing succeeds without decompressing the 200 KB symlink bomb
+    let bomb_reader = archive.ZipReader.from_bytes(sym_patched.to_string()) !!
+    assert(bomb_reader.entries.length == 1 && bomb_reader.entries[0].is_symlink())
+    assert(bomb_reader.entries[0].link == "")
+    // Extracting refuses the oversized symlink target
+    let bomb_extract = false
+    bomb_reader.extract(root + "/sym-bomb") ! bomb_extract = E is .format
+    assert(bomb_extract)
+}
+
+test "TAR streaming zstd multi-block, hardlinks, gzip level, read_in, and max_size" {
+    // > 256 KiB payload forces multiple 128 KiB streaming zstd blocks
+    let big = sample_text(300000, 17)
+    let zstd_tar = tar_zstd_of(3, fn(t: archive.TarWriter) !archive.Error {
+        t.add("big.txt", big) !>
+        t.add_hardlink("big-link.txt", "big.txt") !>
+    })
+    let tr = archive.TarReader.from_bytes(zstd_tar)
+    let e1 = tr.next() !! ?! panic("missing big")
+    assert(e1.size == big.length)
+    let buf = [u8]{ 0 x big.length }
+    assert(tr.read_in(buf) !! == big.length)
+    assert(buf.to_string() == big)
+    let e2 = tr.next() !! ?! panic("missing hardlink")
+    assert(e2.is_hardlink() && e2.link == "big.txt")
+    assert(!isset(tr.next() !!))
+
+    // Corrupted trailing checksum on multi-block streaming zstd archive -> .checksum
+    let bad = ByteBuffer.new()
+    bad.write(zstd_tar)
+    bad[bad.length - 1] = bad[bad.length - 1] ^ 0xff
+    let ck_failed = false
+    tar_entries(bad.to_string()) ! ck_failed = E is .checksum
+    assert(ck_failed)
+
+    // TarWriter.new configurable gzip level (1 vs 9)
+    let gz1_buf = ByteBuffer.new()
+    let tw1 = archive.TarWriter.new(gz1_buf, true, 1)
+    tw1.add("t.txt", big) !!
+    tw1.close() !!
+    let gz9_buf = ByteBuffer.new()
+    let tw9 = archive.TarWriter.new(gz9_buf, true, 9)
+    tw9.add("t.txt", big) !!
+    tw9.close() !!
+    assert(gz9_buf.length <= gz1_buf.length)
+    let r9 = archive.TarReader.from_bytes(gz9_buf.to_string())
+    let e9 = r9.next() !! ?! panic("missing")
+    assert(e9.name == "t.txt")
+    // max_size check on TarReader.read and read_into
+    let lim_fail = false
+    r9.read(100) ! lim_fail = E is .format
+    assert(lim_fail)
+    let small = [u8]{ 0 x 10 }
+    let in_fail = false
+    r9.read_in(small) ! in_fail = E is .format
+    assert(in_fail)
+    assert(r9.read(big.length) !! == big)
+
+    // Huge claimed size in TAR header must not OOM on read()
+    let huge = make_tar_header("huge.bin", '0', 0c77777777777) // 8 GiB - 1
+    let hbuf = ByteBuffer.new()
+    hbuf.write(huge)
+    hbuf.write("tiny")
+    let htar = archive.TarReader.from_bytes(hbuf.to_string())
+    let he = htar.next() !! ?! panic("missing")
+    assert(he.size == 0c77777777777)
+    let huge_failed = false
+    htar.read() ! huge_failed = E is .format
+    assert(huge_failed)
+}
+
+test "Chained symlink escapes, NUL targets, and empty-name links are refused" {
+    let root = temp_dir("symlink-escape")
+
+    // Forward chained symlink escape: sub/a -> .. then sub/b -> a/..
+    let fwd_tar = raw_tar("sub/a", '2', "..") + raw_tar("sub/b", '2', "a/..")
+    let f1 = false
+    archive.TarReader.from_bytes(fwd_tar).extract(root + "/t-fwd") ! f1 = E is .unsafe_path
+    assert(f1)
+    assert(!fs.exists(root + "/t-fwd/sub/b") && !fs.is_symlink(root + "/t-fwd/sub/b"))
+
+    // Reverse chained symlink escape: sub/b -> a/.. then sub/a -> ..
+    let rev_tar = raw_tar("sub/b", '2', "a/..") + raw_tar("sub/a", '2', "..")
+    let f2 = false
+    archive.TarReader.from_bytes(rev_tar).extract(root + "/t-rev") ! f2 = E is .unsafe_path
+    assert(f2)
+    assert(!fs.exists(root + "/t-rev/sub/a") && !fs.is_symlink(root + "/t-rev/sub/a"))
+
+    // Symlink cycle: a -> b, b -> a
+    let cyc_tar = raw_tar("a", '2', "b") + raw_tar("b", '2', "a")
+    let f3 = false
+    archive.TarReader.from_bytes(cyc_tar).extract(root + "/t-cyc") ! f3 = E is .unsafe_path
+    assert(f3)
+
+    // ZIP chained symlink escape rejects BEFORE writing anything to disk
+    let zip_fwd = zip_of(fn(w: archive.ZipWriter) !archive.Error {
+        w.add("good.txt", "should not be written") !>
+        w.add_symlink("sub/a", "..") !>
+        w.add_symlink("sub/b", "a/..") !>
+    })
+    let f4 = false
+    archive.ZipReader.from_bytes(zip_fwd) !!.extract(root + "/z-fwd") ! f4 = E is .unsafe_path
+    assert(f4)
+    assert(!fs.exists(root + "/z-fwd/good.txt"))
+
+    let zip_rev = zip_of(fn(w: archive.ZipWriter) !archive.Error {
+        w.add("good.txt", "should not be written") !>
+        w.add_symlink("sub/b", "a/..") !>
+        w.add_symlink("sub/a", "..") !>
+    })
+    let f5 = false
+    archive.ZipReader.from_bytes(zip_rev) !!.extract(root + "/z-rev") ! f5 = E is .unsafe_path
+    assert(f5)
+    assert(!fs.exists(root + "/z-rev/good.txt"))
+
+    // NUL byte in symlink target (via PAX linkpath)
+    let nul_pax = pax_record("linkpath", "a\x00/../outside")
+    let nul_buf = ByteBuffer.new()
+    nul_buf.write(make_tar_header("././@PaxHeader", 'x', nul_pax.length))
+    nul_buf.write(nul_pax)
+    pad512(nul_buf, nul_pax.length)
+    nul_buf.write(make_tar_header("badlink", '2', 0, "a"))
+    nul_buf.write([u8]{ 0 x 1024 })
+    let f6 = false
+    archive.TarReader.from_bytes(nul_buf.to_string()).extract(root + "/t-nul") ! f6 = E is .unsafe_path
+    assert(f6)
+
+    // Empty cleaned name (".") for symlink and hardlink
+    let f7 = false
+    archive.TarReader.from_bytes(raw_tar(".", '2', "a.txt")).extract(root + "/t-dot-sym") ! f7 = E is .unsafe_path
+    assert(f7)
+    let f8 = false
+    archive.TarReader.from_bytes(raw_tar(".", '1', "a.txt")).extract(root + "/t-dot-hard") ! f8 = E is .unsafe_path
+    assert(f8)
+}
+
+test "ExtractOptions, Writer options/filter, archive.list, and prefixed ZIP extract" {
+    let root = temp_dir("options-test")
+    let src = root + "/src"
+    fs.create_dir_all(src + "/keep") !!
+    fs.create_dir_all(src + "/skip") !!
+    fs.write(src + "/keep/a.txt", "alpha") !!
+    fs.write(src + "/keep/b.log", "ignored log") !!
+    fs.write(src + "/skip/c.txt", "skipped dir") !!
+
+    // archive.create with Options and filter
+    let filtered_zip = root + "/filtered.zip"
+    archive.create(filtered_zip, src, archive.Options { compress: false, mtime: 1650000000 }, fn(rel: String) bool {
+        return !rel.ends_with(".log") && !rel.starts_with("skip")
+    }) !!
+    let entries = archive.list(filtered_zip) !!
+    let has_a = false
+    let has_log = false
+    let has_skip = false
+    each entries as e {
+        if e.name == "keep/a.txt" {
+            has_a = true
+            assert(e.mtime == 1650000000)
+            assert(e.compressed_size == 5)
+        }
+        if e.name.ends_with(".log") : has_log = true
+        if e.name.starts_with("skip") : has_skip = true
+    }
+    assert(has_a && !has_log && !has_skip)
+
+    // Prefixed (self-extracting) ZIP detected by archive.list and archive.extract (both < 512 and > 512 bytes)
+    let prefixed_path = root + "/sfx.bin"
+    fs.write(prefixed_path, "#!/bin/sh\necho stub\nexit 0\n" + (fs.read(filtered_zip) !!)) !!
+    let sfx_entries = archive.list(prefixed_path) !!
+    assert(sfx_entries.length == entries.length)
+    archive.extract(prefixed_path, root + "/sfx-out") !!
+    assert((fs.read(root + "/sfx-out/keep/a.txt") !!) == "alpha")
+
+    let big_prefixed_path = root + "/sfx-big.bin"
+    fs.write(big_prefixed_path, "#!/bin/sh\n" + "#".repeat(2048) + "\n" + (fs.read(filtered_zip) !!)) !!
+    assert((archive.list(big_prefixed_path) !!).length == entries.length)
+    archive.extract(big_prefixed_path, root + "/sfx-big-out") !!
+    assert((fs.read(root + "/sfx-big-out/keep/a.txt") !!) == "alpha")
+
+    // ZipReader.extract with ExtractOptions (strip_components, preserve_mtime, overwrite, allow_symlinks, limits, filter)
+    let pkg_zip = zip_of(fn(w: archive.ZipWriter) !archive.Error {
+        w.add("top/a.txt", "one", archive.Options { mtime: 1600000000 }) !>
+        w.add("top/b.txt", "two-longer", archive.Options { mtime: 1600000000 }) !>
+        w.add_symlink("top/s.txt", "a.txt") !>
+    })
+    let zpkg_path = root + "/pkg.zip"
+    fs.write(zpkg_path, pkg_zip) !!
+    let zout = root + "/zout"
+    archive.extract(zpkg_path, zout, archive.ExtractOptions {
+        strip_components: 1
+        preserve_mtime: true
+        filter: fn(e: archive.Entry) bool { return e.name != "top/b.txt" }
+    }) !!
+    assert((fs.read(zout + "/a.txt") !!) == "one")
+    assert(!fs.exists(zout + "/b.txt"))
+    assert((fs.modified_time(zout + "/a.txt") !!) / 1000000000 == 1600000000)
+    let z_no_sym = false
+    archive.extract(zpkg_path, root + "/z-no-sym", archive.ExtractOptions { allow_symlinks: false }) ! z_no_sym = E is .unsafe_path
+    assert(z_no_sym)
+    assert(!fs.exists(root + "/z-no-sym/top/a.txt"))
+    let z_lim_total = false
+    archive.extract(zpkg_path, root + "/z-lim-total", archive.ExtractOptions { max_total_size: 5 }) ! z_lim_total = E is .format
+    assert(z_lim_total)
+    assert(!fs.exists(root + "/z-lim-total/top/a.txt"))
+    let z_lim_entries = false
+    archive.extract(zpkg_path, root + "/z-lim-ent", archive.ExtractOptions { max_entries: 2 }) ! z_lim_entries = E is .format
+    assert(z_lim_entries)
+    assert(!fs.exists(root + "/z-lim-ent/top/a.txt"))
+
+    // archive.list on .tar.gz and .tar.zst
+    let tgz_path = root + "/pkg.tar.gz"
+    let tzst_path = root + "/pkg.tar.zst"
+    archive.create(tgz_path, src) !!
+    archive.create(tzst_path, src) !!
+    assert((archive.list(tgz_path) !!).length >= 3)
+    assert((archive.list(tzst_path) !!).length >= 3)
+
+    // ExtractOptions: strip_components, preserve_mtime, filter, overwrite, allow_symlinks/hardlinks, limits
+    let pkg_tar = tar_of(false, fn(t: archive.TarWriter) !archive.Error {
+        t.add("top/a.txt", "one", archive.Options { mtime: 1600000000 }) !>
+        t.add("top/b.txt", "two-longer", archive.Options { mtime: 1600000000 }) !>
+        t.add_hardlink("top/h.txt", "top/a.txt") !>
+        t.add_symlink("top/s.txt", "a.txt") !>
+    })
+    let pkg_path = root + "/pkg.tar"
+    fs.write(pkg_path, pkg_tar) !!
+
+    // strip_components: 1 + preserve_mtime: true + filter
+    let out1 = root + "/out1"
+    archive.extract(pkg_path, out1, archive.ExtractOptions {
+        strip_components: 1
+        preserve_mtime: true
+        filter: fn(e: archive.Entry) bool { return e.name != "top/b.txt" }
+    }) !!
+    assert((fs.read(out1 + "/a.txt") !!) == "one")
+    assert((fs.read(out1 + "/h.txt") !!) == "one")
+    assert(!fs.exists(out1 + "/b.txt"))
+    let mtime_sec = (fs.modified_time(out1 + "/a.txt") !!) / 1000000000
+    assert(mtime_sec == 1600000000)
+
+    // overwrite: skip leaves existing file untouched
+    fs.write(out1 + "/a.txt", "custom") !!
+    archive.extract(pkg_path, out1, archive.ExtractOptions {
+        strip_components: 1
+        overwrite: archive.Overwrite.skip
+    }) !!
+    assert((fs.read(out1 + "/a.txt") !!) == "custom")
+    assert((fs.read(out1 + "/b.txt") !!) == "two-longer")
+
+    // overwrite: error throws .io when destination exists
+    let ow_err = false
+    archive.extract(pkg_path, out1, archive.ExtractOptions {
+        strip_components: 1
+        overwrite: archive.Overwrite.error
+    }) ! ow_err = E is .io
+    assert(ow_err)
+
+    // allow_symlinks: false and allow_hardlinks: false
+    let no_sym = false
+    archive.extract(pkg_path, root + "/no-sym", archive.ExtractOptions { allow_symlinks: false }) ! no_sym = E is .unsafe_path
+    assert(no_sym)
+    let no_hard = false
+    archive.extract(pkg_path, root + "/no-hard", archive.ExtractOptions { allow_hardlinks: false }) ! no_hard = E is .unsafe_path
+    assert(no_hard)
+
+    // max_entries, max_file_size, max_total_size
+    let lim_ent = false
+    archive.extract(pkg_path, root + "/lim1", archive.ExtractOptions { max_entries: 2 }) ! lim_ent = E is .format
+    assert(lim_ent)
+    let lim_file = false
+    archive.extract(pkg_path, root + "/lim2", archive.ExtractOptions { max_file_size: 5 }) ! lim_file = E is .format
+    assert(lim_file)
+    let lim_total = false
+    archive.extract(pkg_path, root + "/lim3", archive.ExtractOptions { max_total_size: 10 }) ! lim_total = E is .format
+    assert(lim_total)
+}

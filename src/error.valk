@@ -3,8 +3,8 @@
 /// - `format(message)`: the data is not a valid ZIP or TAR archive, or ends too early.
 /// - `checksum(message)`: an entry's CRC-32, a TAR header checksum, or a Zstandard checksum does
 ///   not match.
-/// - `unsupported(message)`: a feature this package does not read, such as encryption or a
-///   compression method other than stored and deflate.
+/// - `unsupported(message)`: a feature this package does not read, such as encryption,
+///   multi-disk archives, or an unsupported compression method.
 /// - `unsafe_path(message)`: an entry would be written outside the destination directory: an
 ///   absolute name, a `..` component, or a symlink that leads out of it.
 /// - `missing(message)`: no entry has the name that was asked for.

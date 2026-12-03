@@ -12,6 +12,24 @@
     other
 }
 
+/// Compression algorithm used when writing ZIP entries with `Options.compress` enabled.
++ enum Compression {
+    /// Raw DEFLATE (ZIP method 8, the default).
+    deflate
+    /// Zstandard (ZIP method 93, RFC 8878).
+    zstd
+}
+
+/// What extraction does when a destination file already exists.
++ enum Overwrite {
+    /// Replace the existing file (the default).
+    replace
+    /// Leave the existing file untouched and skip the entry.
+    skip
+    /// Throw an `io` error.
+    error
+}
+
 /// One file, directory or link in an archive.
 + class Entry {
     /// The path inside the archive, with `/` between components and no trailing `/`.
@@ -28,16 +46,32 @@
     + link: String ("")
     /// ZIP: the size of the stored data, compressed or not. TAR: the same as `size`.
     + compressed_size: uint (0)
+    /// ZIP: the entry comment; empty for TAR entries or when unset.
+    + comment: String ("")
+    /// TAR: numeric user ID of the owner; 0 for ZIP entries.
+    + uid: uint (0)
+    /// TAR: numeric group ID of the owner; 0 for ZIP entries.
+    + gid: uint (0)
+    /// TAR: owner user name; empty for ZIP entries or when unset.
+    + uname: String ("")
+    /// TAR: owner group name; empty for ZIP entries or when unset.
+    + gname: String ("")
     // ZIP only
     method: uint (0)
     crc: u32 (0)
     flags: uint (0)
     header_offset: uint (0)
+    // Actual uncompressed payload size in ZIP (preserves symlink target length while `size` is 0)
+    raw_size: uint (0)
 
     /// Whether this is a regular file.
     + fn is_file() bool { return this.kind == EntryKind.file }
     /// Whether this is a directory.
     + fn is_dir() bool { return this.kind == EntryKind.directory }
+    /// Whether this is a symbolic link.
+    + fn is_symlink() bool { return this.kind == EntryKind.symlink }
+    /// Whether this is a TAR hard link.
+    + fn is_hardlink() bool { return this.kind == EntryKind.hardlink }
 }
 
 /// How an entry is written. Every field has a default:
@@ -47,12 +81,49 @@
 /// ```
 + struct Options {
     /// The permission bits; 0 means `0c644` for files, `0c755` for directories and `0c777` for
-    /// symlinks.
+    /// symlinks (or the file's mode from disk in `add_file` and `add_tree`).
     + mode: u32 (0)
-    /// The modification time in seconds since the Unix epoch; `null` means now.
+    /// The modification time in seconds since the Unix epoch; `null` means now (or the file's
+    /// modification time from disk in `add_file` and `add_tree`).
     + mtime: ?int (null)
-    /// ZIP only: deflate the contents. A file that does not get smaller is stored as it is.
+    /// ZIP only: compress the contents. A file that does not get smaller is stored as it is.
     + compress: bool (true)
-    /// ZIP only: the deflate level, from 1 (fastest) to 9 (smallest).
+    /// ZIP only: the compression level, from 1 (fastest) to 9 (smallest).
     + level: uint (6)
+    /// ZIP only: compression algorithm when `compress` is set (`deflate` by default, or `zstd`).
+    + compression: Compression (Compression.deflate)
+    /// ZIP only: optional entry comment written to the central directory.
+    + comment: String ("")
+}
+
+/// Controls how an archive is extracted. Every field has a default:
+///
+/// ```valk
+/// archive.extract("release.tar.gz", "out", archive.ExtractOptions {
+///     strip_components: 1
+///     preserve_mtime: true
+///     max_total_size: 100 * 1024 * 1024
+/// }) ! panic(E.message)
+/// ```
++ struct ExtractOptions {
+    /// Maximum number of entries to process; 0 means unlimited. Defaults to 100,000.
+    + max_entries: uint (100000)
+    /// Maximum total uncompressed bytes to write across all entries; 0 means unlimited.
+    /// Defaults to 1 GiB.
+    + max_total_size: uint (1073741824)
+    /// Maximum uncompressed bytes for a single file; 0 means unlimited.
+    + max_file_size: uint (0)
+    /// Restore each extracted file's modification time from the archive when positive.
+    + preserve_mtime: bool (false)
+    /// Drop this many leading path components from each entry name; entries with no remaining
+    /// components are skipped.
+    + strip_components: uint (0)
+    /// What to do when a destination file already exists (`replace` by default).
+    + overwrite: Overwrite (Overwrite.replace)
+    /// Whether symbolic links may be extracted; when `false`, symlinks throw `unsafe_path`.
+    + allow_symlinks: bool (true)
+    /// Whether TAR hard links may be extracted; when `false`, hard links throw `unsafe_path`.
+    + allow_hardlinks: bool (true)
+    /// Optional predicate; only entries for which it returns `true` are extracted.
+    + filter: ?fn(Entry)(bool) (null)
 }
