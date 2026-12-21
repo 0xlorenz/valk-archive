@@ -628,8 +628,8 @@ class CheckedSource is io.Reader {
         }
         let link = long_link ?? field_string(header, 157, 100)
         let mode = (parse_number(header, 100, 8) !>) & 0c7777
-        let uid = parse_number(header, 108, 8) !? 0
-        let gid = parse_number(header, 116, 8) !? 0
+        let uid = parse_number(header, 108, 8) ! 0
+        let gid = parse_number(header, 116, 8) ! 0
         let uname = is_ustar ? field_string(header, 265, 32) : ""
         let gname = is_ustar ? field_string(header, 297, 32) : ""
         let mtime_value = parse_time(header, 136, 12) !>
@@ -645,9 +645,9 @@ class CheckedSource is io.Reader {
             let p_mtime = pax_value(pax, this.globals, "mtime")
             if isset(p_mtime) : mtime_value = parse_pax_time(p_mtime) !>
             let p_uid = pax_value(pax, this.globals, "uid")
-            if isset(p_uid) : uid = p_uid.to_uint() !? uid
+            if isset(p_uid) : uid = p_uid.to_uint() ! uid
             let p_gid = pax_value(pax, this.globals, "gid")
-            if isset(p_gid) : gid = p_gid.to_uint() !? gid
+            if isset(p_gid) : gid = p_gid.to_uint() ! gid
             let p_uname = pax_value(pax, this.globals, "uname")
             if isset(p_uname) : uname = p_uname
             let p_gname = pax_value(pax, this.globals, "gname")
@@ -708,11 +708,11 @@ fn check_tar_header(header: local &[u8]) !Error {
 
 fn pax_value(pax: ?Map[String], globals: Map[String], key: String) ?String {
     if isset(pax) && pax.has(key) {
-        let v = pax.get(key) !? ""
+        let v = pax.get(key) ! ""
         return v.length > 0 ? v : null
     }
     if globals.has(key) {
-        let v = globals.get(key) !? ""
+        let v = globals.get(key) ! ""
         return v.length > 0 ? v : null
     }
     return null
@@ -814,7 +814,7 @@ fn parse_pax(data: String, into: Map[String], is_global: bool) !Error {
 fn parse_pax_time(text: String) int !Error {
     let negative = text.starts_with("-")
     let digits = negative ? text.range(1, text.length - 1) : text
-    let dot = digits.index_of_byte('.') !? digits.length
+    let dot = digits.index_of_byte('.') ! digits.length
     let seconds = digits.range(0, dot).to_uint() ! throw .format("A PAX time is not a number")
     if seconds > int.$max.to(uint) : throw .format("A PAX time is out of range")
     let value = seconds.to(int)

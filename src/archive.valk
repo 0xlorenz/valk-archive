@@ -64,9 +64,9 @@ use valk.fs
 /// other extension. Optional `options` and `filter` are forwarded to `Writer.add_tree`.
 + fn create(path: String, dir: String, options: Options (Options{}), filter: ?fn(String)(bool) (null)) !Error {
     let lower = path.lower()
-    let writer: Writer = <{
-        if lower.ends_with(".zip") : return ZipWriter.create(path) !>
-        if lower.ends_with(".tar") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".tar.zst") || lower.ends_with(".tzst") : return TarWriter.create(path) !>
+    let writer: Writer = {
+        if lower.ends_with(".zip") : <- ZipWriter.create(path) !>
+        if lower.ends_with(".tar") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".tar.zst") || lower.ends_with(".tzst") : <- TarWriter.create(path) !>
         throw .unsupported("Cannot tell the archive format of '" + path + "': use .zip, .tar, .tar.gz, .tgz, .tar.zst or .tzst")
     }
     writer.add_tree(dir, "", options, filter) ! {

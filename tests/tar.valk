@@ -70,20 +70,20 @@ test "TAR streaming reads" {
         tar.add("three", text) !>
     })
     let tar = archive.TarReader.new(TrickleReader { text: data, step: 5000 })
-    let one = tar.next() !! ?! panic("missing")
+    let one = tar.next() !! ?? panic("missing")
     assert(one.name == "one")
     // Read a part, then skip the rest
     let stream = tar.stream()
     let buf = [u8]{ 0 x 100 }
     assert(stream.read(buf) !! == 100)
-    let two = tar.next() !! ?! panic("missing")
+    let two = tar.next() !! ?? panic("missing")
     assert(two.name == "two")
     // The old stream reads nothing more
     assert(stream.read(buf) !! == 0)
     let out = ByteBuffer.new()
     assert(tar.read_into(out) !! == 6)
     assert(out == "second")
-    let three = tar.next() !! ?! panic("missing")
+    let three = tar.next() !! ?? panic("missing")
     assert(three.name == "three")
     assert(io.read_all(tar.stream()) !! == text)
     assert(!isset(tar.next() !!))
@@ -170,12 +170,12 @@ test "TAR zstd round trip" {
         tar.add("two", "second") !>
     })
     let reader = archive.TarReader.new(TrickleReader { text: stream_data, step: 333 })
-    let one = reader.next() !! ?! panic("missing")
+    let one = reader.next() !! ?? panic("missing")
     assert(one.name == "one")
     let st = reader.stream()
     let buf = [u8]{ 0 x 50 }
     assert(st.read(buf) !! == 50)
-    let two = reader.next() !! ?! panic("missing")
+    let two = reader.next() !! ?? panic("missing")
     assert(two.name == "two")
     assert(st.read(buf) !! == 0)
     let out = ByteBuffer.new()
@@ -218,7 +218,7 @@ test "TAR zstd damage and limits" {
     // Unlimited (0) reads fine
     let unlimited = archive.TarReader.new(TrickleReader { text: data, step: 512 })
     unlimited.max_zstd_size = 0
-    let entry = unlimited.next() !! ?! panic("missing")
+    let entry = unlimited.next() !! ?? panic("missing")
     assert(entry.name == "a.txt")
     // Empty TAR inside a valid Zstd frame
     assert((tar_entries(compress.zstd("")) !!).length == 0)

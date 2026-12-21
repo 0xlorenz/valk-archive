@@ -83,14 +83,14 @@ test "TAR PAX size override and metadata fields" {
     out.write([u8]{ 0 x 1024 })
 
     let tar = archive.TarReader.from_bytes(out.to_string())
-    let e1 = tar.next() !! ?! panic("missing e1")
+    let e1 = tar.next() !! ?? panic("missing e1")
     assert(e1.name == "pax-file.txt")
     assert(e1.size == payload.length)
     assert(e1.uid == 1234 && e1.gid == 5678)
     assert(e1.uname == "alice" && e1.gname == "devs")
     assert(tar.read() !! == payload)
 
-    let e2 = tar.next() !! ?! panic("missing e2")
+    let e2 = tar.next() !! ?? panic("missing e2")
     assert(e2.name == "after.txt")
     assert(e2.size == 5)
     assert(e2.uid == 42 && e2.gid == 99)
@@ -120,9 +120,9 @@ test "TAR PAX global deletion and malformed lengths" {
     out.write([u8]{ 0 x 1024 })
 
     let tar = archive.TarReader.from_bytes(out.to_string())
-    let e1 = tar.next() !! ?! panic("missing e1")
+    let e1 = tar.next() !! ?? panic("missing e1")
     assert(e1.uname == "globaluser")
-    let e2 = tar.next() !! ?! panic("missing e2")
+    let e2 = tar.next() !! ?? panic("missing e2")
     assert(e2.uname == "hdruser")
 
     // Malformed PAX records must throw .format without underflow/overflow
@@ -166,7 +166,7 @@ test "ZIP symlink read, stream, read_in, read_view, and unsupported listing" {
         zip.add_symlink("link", "target.txt") !>
     })
     let zip = archive.ZipReader.from_bytes(data) !!
-    let link = zip.find("link") ?! panic("missing link")
+    let link = zip.find("link") ?? panic("missing link")
     assert(link.is_symlink())
     assert(!link.is_file() && !link.is_dir() && !link.is_hardlink())
     assert(link.size == 0)
@@ -180,7 +180,7 @@ test "ZIP symlink read, stream, read_in, read_view, and unsupported listing" {
     let buf = [u8]{ 0 x 32 }
     assert(zip.read_in("link", buf) !! == 10)
     assert(buf.view(0, 10).to_string() == "target.txt")
-    let view = zip.read_view("link") !! ?! panic("expected view for stored symlink")
+    let view = zip.read_view("link") !! ?? panic("expected view for stored symlink")
     assert(view.to_string() == "target.txt")
     assert(io.read_all(zip.stream("link") !!) !! == "target.txt")
 
@@ -242,16 +242,16 @@ test "ZIP performance APIs, Zstd method 93, open_entry, comments, negative mtime
     assert(reader.read("stream-zstd.txt") !! == text)
     assert(reader.read("stream-empty.txt") !! == "")
 
-    let e_stored = reader.find("stored.txt") ?! panic("missing")
+    let e_stored = reader.find("stored.txt") ?? panic("missing")
     assert(e_stored.comment == "stored note")
     assert(e_stored.mtime == -1000)
-    let e_defl = reader.find("deflated.txt") ?! panic("missing")
+    let e_defl = reader.find("deflated.txt") ?? panic("missing")
     assert(e_defl.comment == "deflated café")
-    let e_zstd = reader.find("zstd.txt") ?! panic("missing")
+    let e_zstd = reader.find("zstd.txt") ?? panic("missing")
     assert(e_zstd.compressed_size < text.length / 2)
 
     // Zero-copy read_view returns slice for in-memory stored, null for compressed
-    let v_stored = reader.read_view("stored.txt") !! ?! panic("expected view")
+    let v_stored = reader.read_view("stored.txt") !! ?? panic("expected view")
     assert(v_stored.to_string() == "hello world")
     assert(!isset(reader.read_view("deflated.txt") !!))
     assert(!isset(reader.read_view("zstd.txt") !!))
@@ -403,12 +403,12 @@ test "TAR streaming zstd multi-block, hardlinks, gzip level, read_in, and max_si
         t.add_hardlink("big-link.txt", "big.txt") !>
     })
     let tr = archive.TarReader.from_bytes(zstd_tar)
-    let e1 = tr.next() !! ?! panic("missing big")
+    let e1 = tr.next() !! ?? panic("missing big")
     assert(e1.size == big.length)
     let buf = [u8]{ 0 x big.length }
     assert(tr.read_in(buf) !! == big.length)
     assert(buf.to_string() == big)
-    let e2 = tr.next() !! ?! panic("missing hardlink")
+    let e2 = tr.next() !! ?? panic("missing hardlink")
     assert(e2.is_hardlink() && e2.link == "big.txt")
     assert(!isset(tr.next() !!))
 
@@ -431,7 +431,7 @@ test "TAR streaming zstd multi-block, hardlinks, gzip level, read_in, and max_si
     tw9.close() !!
     assert(gz9_buf.length <= gz1_buf.length)
     let r9 = archive.TarReader.from_bytes(gz9_buf.to_string())
-    let e9 = r9.next() !! ?! panic("missing")
+    let e9 = r9.next() !! ?? panic("missing")
     assert(e9.name == "t.txt")
     // max_size check on TarReader.read and read_into
     let lim_fail = false
@@ -449,7 +449,7 @@ test "TAR streaming zstd multi-block, hardlinks, gzip level, read_in, and max_si
     hbuf.write(huge)
     hbuf.write("tiny")
     let htar = archive.TarReader.from_bytes(hbuf.to_string())
-    let he = htar.next() !! ?! panic("missing")
+    let he = htar.next() !! ?? panic("missing")
     assert(he.size == 0c77777777777)
     let huge_failed = false
     htar.read() ! huge_failed = E is .format

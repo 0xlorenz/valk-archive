@@ -172,7 +172,7 @@ fn decode_cp437(data: local &[u8]) String {
     let out = ByteBuffer.new(data.length * 2)
     each data as byte {
         if byte < 0x80 : out.write_byte(byte)
-        else : out.write(table.get(byte - 0x80) !? "?")
+        else : out.write(table.get(byte - 0x80) ! "?")
     }
     return out.to_string()
 }

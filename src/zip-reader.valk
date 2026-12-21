@@ -188,7 +188,7 @@ class SectionReader is io.Reader {
             if !name.ends_with("/") : return null
             return this.find(name.rtrim("/"))
         }
-        return this.entries.get(index) !? null
+        return this.entries.get(index) ! null
     }
 
     /// Returns whether the archive contains an entry with this name. A trailing `/` is ignored.
@@ -403,17 +403,17 @@ class SectionReader is io.Reader {
     }
 
     fn get(name: String) Entry !Error {
-        return this.find(name) ?! throw .missing("The archive has no entry '" + name + "'")
+        return this.find(name) ?? throw .missing("The archive has no entry '" + name + "'")
     }
 
     fn locate_data(entry: Entry) uint !Error {
         let source = this.source
-        let offset = checked_add(this.base, entry.header_offset) ?! throw .format("The local header offset of '" + entry.name + "' overflows")
+        let offset = checked_add(this.base, entry.header_offset) ?? throw .format("The local header offset of '" + entry.name + "' overflows")
         let header = source.read_exact(offset, 30) !>
         if le32(header, 0) != SIG_LOCAL : throw .format("The local header of '" + entry.name + "' is missing")
-        let after_header = checked_add(offset, 30) ?! throw .format("The local header of '" + entry.name + "' runs past the end of the archive")
-        let after_name = checked_add(after_header, le16(header, 26)) ?! throw .format("The local header of '" + entry.name + "' runs past the end of the archive")
-        let start = checked_add(after_name, le16(header, 28)) ?! throw .format("The local header of '" + entry.name + "' runs past the end of the archive")
+        let after_header = checked_add(offset, 30) ?? throw .format("The local header of '" + entry.name + "' runs past the end of the archive")
+        let after_name = checked_add(after_header, le16(header, 26)) ?? throw .format("The local header of '" + entry.name + "' runs past the end of the archive")
+        let start = checked_add(after_name, le16(header, 28)) ?? throw .format("The local header of '" + entry.name + "' runs past the end of the archive")
         if start > source.size || entry.compressed_size > source.size - start : throw .format("The data of '" + entry.name + "' runs past the end of the archive")
         return start
     }
@@ -494,7 +494,7 @@ class SectionReader is io.Reader {
                     throw .unsupported("Multi-disk and spanned ZIP archives are not supported")
                 }
                 let record_offset = le64(locator, 8)
-                let record: &[u8] = source.read_exact(record_offset, 56) !? ""
+                let record: &[u8] = source.read_exact(record_offset, 56) ! ""
                 if record.length < 56 || le32(record, 0) != SIG_EOCD64 {
                     // Data before the archive moved the record: look right before the locator
                     if end_start < 76 : throw .format("The ZIP64 end of central directory record is missing")

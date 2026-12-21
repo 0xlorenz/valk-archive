@@ -41,7 +41,7 @@ fn error_kind(e: archive.Error) String {
 fn read_zip(sample: Sample) bool !archive.Error {
     let zip = archive.ZipReader.open("tests/samples/" + sample.file) !>
     defer zip.close()
-    let first = sample.entries.get(0) !? Expect{}
+    let first = sample.entries.get(0) ! Expect{}
     if first.error.length > 0 {
         // Reading a file entry fails
         let entry = zip.entries.find(fn(e: archive.Entry) bool { return e.is_file() }) ! return false
@@ -62,7 +62,7 @@ fn read_tar(sample: Sample) bool !archive.Error {
     let tar = archive.TarReader.open("tests/samples/" + sample.file) !>
     defer tar.close()
     each sample.entries as expect {
-        let entry = tar.next() !> ?! return false
+        let entry = tar.next() !> ?? return false
         if !check_entry(sample.file, entry, tar.read() !>, expect) : return false
     }
     return !isset(tar.next() !>)

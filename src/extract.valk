@@ -57,7 +57,7 @@ fn resolve_symlink_stays_inside(name: String, target: String, symlinks: Map[Stri
         if isset(watched) && has_dotdot : watched.add(cur)
         let link_target: ?String = null
         if symlinks.has(cur) {
-            link_target = symlinks.get(cur) !? null
+            link_target = symlinks.get(cur) ! null
         } else if isset(root) {
             let disk_path = fs.add(root, cur)
             if fs.is_symlink(disk_path) {
@@ -214,7 +214,7 @@ class Extractor {
             if clean.length == 0 : throw .unsafe_path("The symlink '" + entry.name + "' has no name")
             // Tentatively include this symlink so cycles (`a -> b`, `b -> a`) and reverse
             // chains (`sub/b -> a/..`, then `sub/a -> ..`) are detected immediately
-            let prev = this.symlinks.get(clean) !? null
+            let prev = this.symlinks.get(clean) ! null
             this.symlinks.set(clean, entry.link)
             let ok = resolve_symlink_stays_inside(clean, entry.link, this.symlinks, this.root, this.symlink_watches)
             if ok && this.symlink_watches.has(clean) {
