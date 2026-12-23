@@ -215,3 +215,7 @@ archives in `tests/samples` (written by Python, Info-ZIP and GNU tar) and what P
 them. `sh bench/crosscheck.sh` checks the other direction: archives written by this package must
 read and extract the same with Python, `unzip`, GNU tar and bsdtar. `python3 bench/bench.py`
 runs the benchmarks.
+
+## License
+
+[MIT](LICENSE).
