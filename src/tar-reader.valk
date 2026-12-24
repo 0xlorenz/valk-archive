@@ -185,6 +185,7 @@ class ZstdFrameTracker {
 class CheckedSource is io.Reader {
     inner: io.Reader
     failed: bool (false)
+    bytes_read: uint (0)
     zstd_tracker: ?ZstdFrameTracker (null)
 
     + fn read(buf: local mut &[u8]) uint !io.IoError {
@@ -193,6 +194,7 @@ class CheckedSource is io.Reader {
             this.failed = true
             throw E
         }
+        this.bytes_read += count
         let tracker = this.zstd_tracker
         if isset(tracker) && count > 0 : tracker.feed(buf.view(0, count))
         return count
@@ -218,6 +220,12 @@ class CheckedSource is io.Reader {
     /// Maximum uncompressed bytes allowed when decompressing a Zstandard archive; 0 means
     /// unlimited. Defaults to 1 GiB.
     + max_zstd_size: uint (TAR_ZSTD_LIMIT)
+    /// Maximum uncompressed bytes allowed when decompressing a gzip or Zstandard archive;
+    /// 0 means no extra cap beyond `max_zstd_size`.
+    + max_decompressed_size: uint (0)
+    /// Maximum decompression ratio (e.g. `100` for 100:1) for compressed TAR streams, checked
+    /// once more than 64 KiB has been decompressed; 0 means unlimited.
+    + max_ratio: uint (0)
     - source: io.Reader
     - file: ?fs.FileStream (null)
     - file_size: uint (0)
@@ -235,12 +243,12 @@ class CheckedSource is io.Reader {
     // Counts entries, so a stream of an earlier entry stops
     - generation: uint (0)
     - globals: Map[String] (.{})
-    // Compression tracking for accurate error classification and zstd size limits
+    // Compression tracking for accurate error classification and decompression limits
     - decompressor: ?compress.Decompressor (null)
     - checked_source: ?CheckedSource (null)
     - is_gzip: bool (false)
     - is_zstd_stream: bool (false)
-    - zstd_decompressed: uint (0)
+    - decompressed_bytes: uint (0)
 
     /// Reads a TAR archive from `source`. Gzip and Zstandard data are recognized and
     /// decompressed as they stream.
@@ -253,6 +261,36 @@ class CheckedSource is io.Reader {
     /// Reads a TAR archive that is in memory; the bytes are not copied.
     + static fn from_bytes(data: &[u8]) TarReader {
         return TarReader.new(BytesReader { data: data })
+    }
+
+    /// Reuses this reader and its internal buffers for a new `source`.
+    ///
+    /// Preserves configured limits (`max_zstd_size`, `max_decompressed_size`, `max_ratio`).
+    + fn reset(source: io.Reader) {
+        let file = this.file
+        this.file = null
+        if isset(file) : file.close() _
+        this.file_size = 0
+        this.source = source
+        this.pos = 0
+        this.end = 0
+        this.eof = false
+        this.finished = false
+        this.remaining = 0
+        this.padding = 0
+        this.current = null
+        this.generation = 0
+        this.globals.clear()
+        this.decompressor = null
+        this.checked_source = null
+        this.is_gzip = false
+        this.is_zstd_stream = false
+        this.decompressed_bytes = 0
+    }
+
+    /// Reuses this reader and its internal buffers for a new in-memory TAR archive.
+    + fn reset_bytes(data: &[u8]) {
+        this.reset(BytesReader { data: data })
     }
 
     /// Opens the TAR file at `path`, which may be gzip-compressed (`.tar.gz`, `.tgz`) or
@@ -339,7 +377,7 @@ class CheckedSource is io.Reader {
         }
         let out = ByteBuffer.new(initial_cap(this.remaining, max_size))
         this.read_into(out, max_size) !>
-        return out.to_string()
+        return out.into_string()
     }
 
     /// Reads the remaining contents of the current entry directly into `out` without
@@ -400,6 +438,11 @@ class CheckedSource is io.Reader {
     /// already written then. Devices and FIFOs are skipped. See `archive.extract` and
     /// `ExtractOptions`.
     + fn extract(dir: String, options: ExtractOptions (ExtractOptions{})) !Error {
+        let prev_ratio = this.max_ratio
+        if options.max_ratio > 0 && (this.max_ratio == 0 || options.max_ratio < this.max_ratio) {
+            this.max_ratio = options.max_ratio
+        }
+        defer { this.max_ratio = prev_ratio }
         let target = Extractor.new(dir, options) !>
         while true {
             let entry = this.next() !>
@@ -420,7 +463,7 @@ class CheckedSource is io.Reader {
                 }
                 file.close() ! throw .io("Cannot write '" + entry.name + "'")
                 target.record_written(written)
-                target.apply_mtime(path, entry.mtime)
+                target.apply_mtime(path, entry.mtime, entry.mtime_nsec)
                 continue
             }
             target.add(entry, clean) !>
@@ -541,17 +584,23 @@ class CheckedSource is io.Reader {
             this.eof = true
             return 0
         }
-        if this.is_zstd_stream {
+        if this.is_gzip || this.is_zstd_stream {
             let checked = this.checked_source
-            if isset(checked) {
+            if this.is_zstd_stream && isset(checked) {
                 let tracker = checked.zstd_tracker
                 if isset(tracker) && isset(dec) : tracker.prune_before(dec.consumed())
             }
-            if this.max_zstd_size > 0 {
-                if count > this.max_zstd_size - this.zstd_decompressed {
-                    throw .format("The Zstandard archive exceeds the size limit")
+            if this.is_zstd_stream && this.max_zstd_size > 0 && count > this.max_zstd_size - this.decompressed_bytes {
+                throw .format("The Zstandard archive exceeds the size limit")
+            }
+            if this.max_decompressed_size > 0 && count > this.max_decompressed_size - this.decompressed_bytes {
+                throw .format("The compressed TAR archive exceeds the size limit")
+            }
+            this.decompressed_bytes += count
+            if this.max_ratio > 0 && this.decompressed_bytes > 65536 && isset(checked) {
+                if exceeds_ratio(this.decompressed_bytes, checked.bytes_read, this.max_ratio) {
+                    throw .format("The compressed TAR archive exceeds the compression ratio limit of " + this.max_ratio + ":1")
                 }
-                this.zstd_decompressed += count
             }
         }
         return count
@@ -614,7 +663,7 @@ class CheckedSource is io.Reader {
             left -= got
         }
         this.skip((512 - size % 512) % 512) !>
-        return out.to_string()
+        return out.into_string()
     }
 
     fn make_entry(header: local &[u8], size: uint, pax: ?Map[String], long_name: ?String, long_link: ?String) Entry !Error {
@@ -633,6 +682,8 @@ class CheckedSource is io.Reader {
         let uname = is_ustar ? field_string(header, 265, 32) : ""
         let gname = is_ustar ? field_string(header, 297, 32) : ""
         let mtime_value = parse_time(header, 136, 12) !>
+        let mtime_nsec: u32 = 0
+        let entry_pax: ?Map[String] = null
         // PAX records override the header; per-entry ones override global ones (and empty
         // per-entry records cancel global overrides back to header defaults)
         if isset(pax) || this.globals.length > 0 {
@@ -643,7 +694,11 @@ class CheckedSource is io.Reader {
             let p_size = pax_value(pax, this.globals, "size")
             if isset(p_size) : size = p_size.to_uint() ! throw .format("A PAX size is not a number")
             let p_mtime = pax_value(pax, this.globals, "mtime")
-            if isset(p_mtime) : mtime_value = parse_pax_time(p_mtime) !>
+            if isset(p_mtime) {
+                let sec, nsec = parse_pax_time(p_mtime) !>
+                mtime_value = sec
+                mtime_nsec = nsec
+            }
             let p_uid = pax_value(pax, this.globals, "uid")
             if isset(p_uid) : uid = p_uid.to_uint() ! uid
             let p_gid = pax_value(pax, this.globals, "gid")
@@ -652,6 +707,17 @@ class CheckedSource is io.Reader {
             if isset(p_uname) : uname = p_uname
             let p_gname = pax_value(pax, this.globals, "gname")
             if isset(p_gname) : gname = p_gname
+            let merged = Map[String]{}
+            each this.globals as gv, gk {
+                if gv.length > 0 : merged.set(gk, gv)
+            }
+            if isset(pax) {
+                each pax as pv, pk {
+                    if pv.length == 0 : merged.remove(pk)
+                    else : merged.set(pk, pv)
+                }
+            }
+            if merged.length > 0 : entry_pax = merged
         }
         let kind = EntryKind.other
         if type == '0' || type == 0 || type == '7' {
@@ -662,6 +728,8 @@ class CheckedSource is io.Reader {
             kind = EntryKind.symlink
         } else if type == '1' {
             kind = EntryKind.hardlink
+        } else if type == '6' {
+            kind = EntryKind.fifo
         }
         while name.length > 1 && name.ends_with("/") {
             name = name.range(0, name.length - 1)
@@ -672,12 +740,14 @@ class CheckedSource is io.Reader {
             size: size
             mode: mode.to(u32)
             mtime: mtime_value
+            mtime_nsec: mtime_nsec
             link: kind == EntryKind.symlink || kind == EntryKind.hardlink ? link : ""
             compressed_size: size
             uid: uid
             gid: gid
             uname: uname
             gname: gname
+            pax: entry_pax
         }
     }
 }
@@ -810,18 +880,38 @@ fn parse_pax(data: String, into: Map[String], is_global: bool) !Error {
     }
 }
 
-// Seconds with an optional fraction, which is dropped
-fn parse_pax_time(text: String) int !Error {
+// Seconds with optional fractional nanoseconds; negative times round toward minus infinity
+// so `time = sec + nsec * 1e-9` with `0 <= nsec < 1_000_000_000`.
+fn parse_pax_time(text: String) (int, u32) !Error {
     let negative = text.starts_with("-")
     let digits = negative ? text.range(1, text.length - 1) : text
     let dot = digits.index_of_byte('.') ! digits.length
     let seconds = digits.range(0, dot).to_uint() ! throw .format("A PAX time is not a number")
     if seconds > int.$max.to(uint) : throw .format("A PAX time is out of range")
+    let nsec: u32 = 0
+    let has_nonzero_frac = false
+    if dot < digits.length {
+        let i = dot + 1
+        let place: u32 = 100000000
+        while i < digits.length {
+            let c = digits[i]
+            if c < '0' || c > '9' : throw .format("A PAX time is not a number")
+            let d = (c - '0').to(u32)
+            if d != 0 : has_nonzero_frac = true
+            if place > 0 {
+                nsec += d * place
+                place /= 10
+            }
+            i++
+        }
+    }
     let value = seconds.to(int)
     if negative {
         value = -value
-        // Round toward minus infinity, as the fraction counts up from there
-        if dot < digits.length && digits.range(dot + 1, digits.length - dot - 1).trim("0").length > 0 : value--
+        if has_nonzero_frac {
+            value--
+            nsec = nsec == 0 ? 999999999 : 1000000000 - nsec
+        }
     }
-    return value
+    return (value, nsec)
 }

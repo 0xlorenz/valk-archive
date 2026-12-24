@@ -1,3 +1,15 @@
+/// Archive container format.
++ enum Format {
+    /// ZIP archive (`.zip`).
+    zip
+    /// Uncompressed TAR archive (`.tar`).
+    tar
+    /// Gzip-compressed TAR archive (`.tar.gz`, `.tgz`).
+    tar_gz
+    /// Zstandard-compressed TAR archive (`.tar.zst`, `.tzst`).
+    tar_zst
+}
+
 /// What an archive entry is.
 + enum EntryKind {
     /// A regular file.
@@ -8,7 +20,9 @@
     symlink
     /// A TAR hard link: another name for an earlier entry, given in `link`.
     hardlink
-    /// Devices, FIFOs and other special files; extraction skips them.
+    /// A TAR named pipe (FIFO); extraction skips it.
+    fifo
+    /// Devices and other special files; extraction skips them.
     other
 }
 
@@ -42,23 +56,31 @@
     + mode: u32 (0c644)
     /// The modification time in seconds since the Unix epoch.
     + mtime: int (0)
+    /// Sub-second modification time in nanoseconds (`0..999_999_999`), from TAR PAX or ZIP NTFS timestamps.
+    + mtime_nsec: u32 (0)
     /// The target of a symlink or hard link; empty otherwise.
     + link: String ("")
     /// ZIP: the size of the stored data, compressed or not. TAR: the same as `size`.
     + compressed_size: uint (0)
+    /// ZIP: the CRC-32 checksum of the uncompressed data; 0 for TAR entries.
+    + crc: u32 (0)
+    /// ZIP: the compression method (0 = stored, 8 = deflate, 93 = zstd); 0 for TAR entries.
+    + method: uint (0)
     /// ZIP: the entry comment; empty for TAR entries or when unset.
     + comment: String ("")
-    /// TAR: numeric user ID of the owner; 0 for ZIP entries.
+    /// Numeric user ID of the owner (TAR headers/PAX, or ZIP `0x7875` extra field); 0 when unset.
     + uid: uint (0)
-    /// TAR: numeric group ID of the owner; 0 for ZIP entries.
+    /// Numeric group ID of the owner (TAR headers/PAX, or ZIP `0x7875` extra field); 0 when unset.
     + gid: uint (0)
     /// TAR: owner user name; empty for ZIP entries or when unset.
     + uname: String ("")
     /// TAR: owner group name; empty for ZIP entries or when unset.
     + gname: String ("")
+    /// TAR: merged PAX extended attributes for this entry, or `null` when none were present.
+    + pax: ?Map[String] (null)
+    /// ZIP: raw central directory extra field bytes; empty for TAR entries or when unset.
+    + extra: &[u8] ("")
     // ZIP only
-    method: uint (0)
-    crc: u32 (0)
     flags: uint (0)
     header_offset: uint (0)
     // Actual uncompressed payload size in ZIP (preserves symlink target length while `size` is 0)
@@ -72,6 +94,30 @@
     + fn is_symlink() bool { return this.kind == EntryKind.symlink }
     /// Whether this is a TAR hard link.
     + fn is_hardlink() bool { return this.kind == EntryKind.hardlink }
+    /// Whether this is a TAR named pipe (FIFO).
+    + fn is_fifo() bool { return this.kind == EntryKind.fifo }
+
+    /// Looks up a ZIP extra field payload by 16-bit header `id`, returning `null` if absent.
+    + fn extra_field(id: u16) ?&[u8] {
+        let extra = this.extra
+        let at: uint = 0
+        while extra.length - at >= 4 {
+            let fid = le16(extra, at)
+            let flen = le16(extra, at + 2)
+            let data_at = at + 4
+            if flen > extra.length - data_at : break
+            if fid == id.to(uint) : return extra.view(data_at, flen)
+            at = data_at + flen
+        }
+        return null
+    }
+
+    /// Looks up a TAR PAX attribute by `key`, returning `null` if absent.
+    + fn pax_attr(key: String) ?String {
+        let attrs = this.pax
+        if !isset(attrs) : return null
+        return attrs.get(key) ! null
+    }
 }
 
 /// How an entry is written. Every field has a default:
@@ -86,6 +132,9 @@
     /// The modification time in seconds since the Unix epoch; `null` means now (or the file's
     /// modification time from disk in `add_file` and `add_tree`).
     + mtime: ?int (null)
+    /// Sub-second modification time in nanoseconds (`0..999_999_999`); written in TAR PAX
+    /// `mtime` and ZIP NTFS `0x000a` extra fields when non-zero.
+    + mtime_nsec: u32 (0)
     /// ZIP only: compress the contents. A file that does not get smaller is stored as it is.
     + compress: bool (true)
     /// ZIP only: the compression level, from 1 (fastest) to 9 (smallest).
@@ -94,6 +143,18 @@
     + compression: Compression (Compression.deflate)
     /// ZIP only: optional entry comment written to the central directory.
     + comment: String ("")
+    /// TAR only: numeric owner user ID.
+    + uid: uint (0)
+    /// TAR only: numeric owner group ID.
+    + gid: uint (0)
+    /// TAR only: owner user name.
+    + uname: String ("")
+    /// TAR only: owner group name.
+    + gname: String ("")
+    /// TAR only: custom PAX extended header attributes for this entry.
+    + pax: ?Map[String] (null)
+    /// ZIP only: custom raw extra field bytes (each record: u16 id, u16 size, payload).
+    + extra: &[u8] ("")
 }
 
 /// Controls how an archive is extracted. Every field has a default:
@@ -113,6 +174,11 @@
     + max_total_size: uint (1073741824)
     /// Maximum uncompressed bytes for a single file; 0 means unlimited.
     + max_file_size: uint (0)
+    /// Maximum uncompressed-to-compressed ratio (e.g. `100` for 100:1) to guard against
+    /// decompression bombs; 0 means unlimited.
+    + max_ratio: uint (0)
+    /// Restore sanitized permission bits on extracted files and directories (`true` by default).
+    + preserve_permissions: bool (true)
     /// Restore each extracted file's modification time from the archive when positive.
     + preserve_mtime: bool (false)
     /// Drop this many leading path components from each entry name; entries with no remaining
@@ -124,6 +190,11 @@
     + allow_symlinks: bool (true)
     /// Whether TAR hard links may be extracted; when `false`, hard links throw `unsafe_path`.
     + allow_hardlinks: bool (true)
+    /// Optional glob patterns (`*`, `**`, `?`, `[a-z]`); when non-empty, only matching entries
+    /// are extracted.
+    + include: ?Array[String] (null)
+    /// Optional glob patterns; matching entries are skipped.
+    + exclude: ?Array[String] (null)
     /// Optional predicate; only entries for which it returns `true` are extracted.
     + filter: ?fn(Entry)(bool) (null)
 }

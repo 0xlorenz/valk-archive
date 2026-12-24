@@ -26,10 +26,17 @@ use valk.compress
         let entry_options = Options {
             mode: options.mode != 0 ? (options.mode & 0c7777) : (info.permissions & 0c7777)
             mtime: options.mtime ?? (info.modified_time / 1000000000).to(int)
+            mtime_nsec: options.mtime_nsec
             compress: options.compress
             level: options.level
             compression: options.compression
             comment: options.comment
+            uid: options.uid
+            gid: options.gid
+            uname: options.uname
+            gname: options.gname
+            pax: options.pax
+            extra: options.extra
         }
         if info.kind == fs.FileKind.directory {
             this.add_dir(name, entry_options) !>
@@ -53,7 +60,7 @@ use valk.compress
     /// ```valk
     /// zip.add_tree("public", "site/") ! panic(E.message)
     /// ```
-    + fn add_tree(dir: String, prefix: String (""), options: Options (Options{}), filter: ?fn(String)(bool) (null)) !Error {
+    + fn add_tree(dir: String, prefix: String (""), options: Options (Options{}), filter: ?local fn(String)(bool) (null)) !Error {
         let names = fs.files_in(dir, true, true, true, true) ! throw .io("Cannot list '" + dir + "'")
         names.sort()
         each names as rel {

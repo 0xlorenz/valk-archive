@@ -152,29 +152,54 @@ fn to_dos_time(unix: int) (uint, uint) {
 // Names
 //
 
-global cp437_table: ?Array[String] (null)
+// Overflow-safe check for whether uncompressed / compressed > max_ratio
+fn exceeds_ratio(uncompressed: uint, compressed: uint, max_ratio: uint) bool $inline {
+    if max_ratio == 0 || uncompressed == 0 : return false
+    if compressed == 0 : return true
+    if compressed > uint.$max / max_ratio : return false
+    return uncompressed > compressed * max_ratio
+}
+
+// Unicode codepoints for CP437 bytes 0x80..0xFF
+@shared cp437_unicode: [u16 x 128] (.{
+    0x00c7, 0x00fc, 0x00e9, 0x00e2, 0x00e4, 0x00e0, 0x00e5, 0x00e7,
+    0x00ea, 0x00eb, 0x00e8, 0x00ef, 0x00ee, 0x00ec, 0x00c4, 0x00c5,
+    0x00c9, 0x00e6, 0x00c6, 0x00f4, 0x00f6, 0x00f2, 0x00fb, 0x00f9,
+    0x00ff, 0x00d6, 0x00dc, 0x00a2, 0x00a3, 0x00a5, 0x20a7, 0x0192,
+    0x00e1, 0x00ed, 0x00f3, 0x00fa, 0x00f1, 0x00d1, 0x00aa, 0x00ba,
+    0x00bf, 0x2310, 0x00ac, 0x00bd, 0x00bc, 0x00a1, 0x00ab, 0x00bb,
+    0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556,
+    0x2555, 0x2563, 0x2551, 0x2557, 0x255d, 0x255c, 0x255b, 0x2510,
+    0x2514, 0x2534, 0x252c, 0x251c, 0x2500, 0x253c, 0x255e, 0x255f,
+    0x255a, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256c, 0x2567,
+    0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256b,
+    0x256a, 0x2518, 0x250c, 0x2588, 0x2584, 0x258c, 0x2590, 0x2580,
+    0x03b1, 0x00df, 0x0393, 0x03c0, 0x03a3, 0x03c3, 0x00b5, 0x03c4,
+    0x03a6, 0x0398, 0x03a9, 0x03b4, 0x221e, 0x03c6, 0x03b5, 0x2229,
+    0x2261, 0x00b1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00f7, 0x2248,
+    0x00b0, 0x2219, 0x00b7, 0x221a, 0x207f, 0x00b2, 0x25a0, 0x00a0
+})
 
 // ZIP names without the UTF-8 flag are in code page 437
 fn decode_cp437(data: local &[u8]) String {
-    let ascii = true
-    each data as byte {
-        if byte >= 0x80 {
-            ascii = false
-            break
-        }
-    }
-    if ascii : return data.to_string()
-    let table = cp437_table
-    if !isset(table) {
-        table = "Ç ü é â ä à å ç ê ë è ï î ì Ä Å É æ Æ ô ö ò û ù ÿ Ö Ü ¢ £ ¥ ₧ ƒ á í ó ú ñ Ñ ª º ¿ ⌐ ¬ ½ ¼ ¡ « » ░ ▒ ▓ │ ┤ ╡ ╢ ╖ ╕ ╣ ║ ╗ ╝ ╜ ╛ ┐ └ ┴ ┬ ├ ─ ┼ ╞ ╟ ╚ ╔ ╩ ╦ ╠ ═ ╬ ╧ ╨ ╤ ╥ ╙ ╘ ╒ ╓ ╫ ╪ ┘ ┌ █ ▄ ▌ ▐ ▀ α ß Γ π Σ σ µ τ Φ Θ Ω δ ∞ φ ε ∩ ≡ ± ≥ ≤ ⌠ ⌡ ÷ ≈ ° ∙ · √ ⁿ ² ■ \xc2\xa0".split(" ")
-        cp437_table = table
-    }
+    if is_ascii(data) : return data.to_string()
     let out = ByteBuffer.new(data.length * 2)
     each data as byte {
-        if byte < 0x80 : out.write_byte(byte)
-        else : out.write(table.get(byte - 0x80) ! "?")
+        if byte < 0x80 {
+            out.write_byte(byte)
+        } else {
+            let cp = cp437_unicode[byte - 0x80].to(uint)
+            if cp < 0x800 {
+                out.write_byte((0xc0 | (cp >> 6)).to(u8))
+                out.write_byte((0x80 | (cp & 0x3f)).to(u8))
+            } else {
+                out.write_byte((0xe0 | (cp >> 12)).to(u8))
+                out.write_byte((0x80 | ((cp >> 6) & 0x3f)).to(u8))
+                out.write_byte((0x80 | (cp & 0x3f)).to(u8))
+            }
+        }
     }
-    return out.to_string()
+    return out.into_string()
 }
 
 fn is_ascii(data: local &[u8]) bool {
@@ -184,56 +209,110 @@ fn is_ascii(data: local &[u8]) bool {
     return true
 }
 
-// Turns a name into `a/b/c`: `\` and repeated `/` become one `/`, and `.` components and
-// slashes at either end go
-fn clean_name(name: String) String {
-    let parts = name.replace("\\", "/").split("/")
-    let out = ByteBuffer.new(name.length)
-    each parts as part {
-        if part.length == 0 || part == "." : continue
-        if out.length > 0 : out.write_byte('/')
-        out.write(part)
+// Fast check for whether `name` is already in clean `a/b/c` form
+fn is_clean_name(name: local &[u8]) bool {
+    let n = name.length
+    if n == 0 : return true
+    if name[0] == '/' || name[n - 1] == '/' : return false
+    let start: uint = 0
+    let i: uint = 0
+    while i < n {
+        let c = name[i]
+        if c == '\\' : return false
+        if c == '/' {
+            let len = i - start
+            if len == 0 || (len == 1 && name[start] == '.') : return false
+            start = i + 1
+        }
+        i++
     }
-    return out.to_string()
+    let last_len = n - start
+    if last_len == 1 && name[start] == '.' : return false
+    return true
 }
 
-// Throws when a name would leave the directory it is extracted into
+// Turns a name into `a/b/c`: `\` and repeated `/` become one `/`, and `.` components and
+// slashes at either end go. Zero-allocation fast path when already clean.
+fn clean_name(name: String) String {
+    if is_clean_name(name) : return name
+    let out = ByteBuffer.new(name.length)
+    let n = name.length
+    let i: uint = 0
+    while i < n {
+        while i < n && (name[i] == '/' || name[i] == '\\') : i++
+        let start = i
+        while i < n && name[i] != '/' && name[i] != '\\' : i++
+        let len = i - start
+        if len == 0 || (len == 1 && name[start] == '.') : continue
+        if out.length > 0 : out.write_byte('/')
+        out.write(name.view(start, len))
+    }
+    return out.into_string()
+}
+
+// Throws when a name would leave the directory it is extracted into (zero-allocation)
 fn check_name(name: String) !Error {
     if name.contains_byte(0) : throw .unsafe_path("The entry name '" + name.escape() + "' holds a zero byte")
-    if name.starts_with("/") || name.starts_with("\\") : throw .unsafe_path("The entry name '" + name + "' is an absolute path")
+    if name.length > 0 && (name[0] == '/' || name[0] == '\\') : throw .unsafe_path("The entry name '" + name + "' is an absolute path")
     if name.length >= 2 && name[1] == ':' : throw .unsafe_path("The entry name '" + name + "' starts with a drive letter")
-    each name.replace("\\", "/").split("/") as part {
-        if part == ".." : throw .unsafe_path("The entry name '" + name + "' leaves the directory with '..'")
+    let n = name.length
+    let i: uint = 0
+    while i < n {
+        let start = i
+        while i < n && name[i] != '/' && name[i] != '\\' : i++
+        if i - start == 2 && name[start] == '.' && name[start + 1] == '.' {
+            throw .unsafe_path("The entry name '" + name + "' leaves the directory with '..'")
+        }
+        i++
     }
 }
 
 // Drops `count` leading path components from a cleaned path; returns "" if nothing remains
 fn strip_path(clean: String, count: uint) String {
     if count == 0 || clean.length == 0 : return clean
-    let parts = clean.split("/")
-    if count >= parts.length : return ""
-    let out = ByteBuffer.new(clean.length)
-    let i = count
-    while i < parts.length {
-        if i > count : out.write_byte('/')
-        out.write(parts[i])
+    let skipped: uint = 0
+    let i: uint = 0
+    let n = clean.length
+    while i < n {
+        if clean[i] == '/' {
+            skipped++
+            if skipped == count {
+                let start = i + 1
+                return start < n ? clean.range(start, n - start) : ""
+            }
+        }
         i++
     }
-    return out.to_string()
+    return ""
 }
 
-// Whether a link target, relative to the directory of `name`, stays inside the root
+// Whether a link target, relative to the directory of `name`, stays inside the root (zero-allocation)
 fn link_stays_inside(name: String, target: String) bool {
     if target.length == 0 : return false
     if target.contains_byte(0) : return false
-    if target.starts_with("/") || target.starts_with("\\") : return false
+    if target[0] == '/' || target[0] == '\\' : return false
     if target.length >= 2 && target[1] == ':' : return false
-    let parts = clean_name(name).split("/")
-    parts.pop_last() _
-    let depth = parts.length
-    each target.replace("\\", "/").split("/") as part {
-        if part.length == 0 || part == "." : continue
-        if part == ".." {
+    // Count cleaned directory components of `name` (total non-empty non-`.` components minus 1)
+    let comps: uint = 0
+    let n = name.length
+    let i: uint = 0
+    while i < n {
+        while i < n && (name[i] == '/' || name[i] == '\\') : i++
+        let start = i
+        while i < n && name[i] != '/' && name[i] != '\\' : i++
+        let len = i - start
+        if len > 0 && !(len == 1 && name[start] == '.') : comps++
+    }
+    let depth: uint = comps > 0 ? comps - 1 : 0
+    let tn = target.length
+    let ti: uint = 0
+    while ti < tn {
+        while ti < tn && (target[ti] == '/' || target[ti] == '\\') : ti++
+        let start = ti
+        while ti < tn && target[ti] != '/' && target[ti] != '\\' : ti++
+        let len = ti - start
+        if len == 0 || (len == 1 && target[start] == '.') : continue
+        if len == 2 && target[start] == '.' && target[start + 1] == '.' {
             if depth == 0 : return false
             depth--
         } else {
@@ -241,6 +320,180 @@ fn link_stays_inside(name: String, target: String) bool {
         }
     }
     return true
+}
+
+/// Returns whether an archive path matches `pattern` (using `/` separators).
+///
+/// Supports `*` (any characters within one path segment), `**` (zero or more path segments),
+/// `?` (one character within a segment), and character classes `[abc]`, `[a-z]`, `[!a]`/`[^a]`.
++ fn glob_match(pattern: local &[u8], path: local &[u8]) bool {
+    let pi: uint = 0
+    let si: uint = 0
+    let star_pi: uint = 0
+    let star_si: uint = 0
+    let has_star = false
+    let pn = pattern.length
+    let sn = path.length
+    // Trim leading slashes on both
+    while pi < pn && pattern[pi] == '/' : pi++
+    while si < sn && path[si] == '/' : si++
+    while si < sn {
+        if pi < pn {
+            let ps, pl, pnext = glob_next_seg(pattern, pi)
+            if pl == 2 && pattern[ps] == '*' && pattern[ps + 1] == '*' {
+                has_star = true
+                star_pi = pnext
+                star_si = si
+                pi = pnext
+                continue
+            }
+            let ss, sl, snext = glob_next_seg(path, si)
+            if glob_match_segment(pattern.view(ps, pl), path.view(ss, sl)) {
+                pi = pnext
+                si = snext
+                continue
+            }
+        }
+        if has_star {
+            let _, _, next_star_si = glob_next_seg(path, star_si)
+            star_si = next_star_si
+            si = star_si
+            pi = star_pi
+            continue
+        }
+        return false
+    }
+    while pi < pn {
+        let ps, pl, pnext = glob_next_seg(pattern, pi)
+        if pl == 2 && pattern[ps] == '*' && pattern[ps + 1] == '*' {
+            pi = pnext
+            continue
+        }
+        return false
+    }
+    return true
+}
+
+fn glob_next_seg(data: local &[u8], at: uint) (uint, uint, uint) $inline {
+    let n = data.length
+    let start = at
+    let i = at
+    while i < n && data[i] != '/' : i++
+    let len = i - start
+    while i < n && data[i] == '/' : i++
+    return (start, len, i)
+}
+
+fn glob_match_segment(pat: local &[u8], seg: local &[u8]) bool {
+    let pi: uint = 0
+    let si: uint = 0
+    let star_pi: uint = 0
+    let star_si: uint = 0
+    let has_star = false
+    let pn = pat.length
+    let sn = seg.length
+    while si < sn {
+        if pi < pn {
+            let pc = pat[pi]
+            if pc == '*' {
+                has_star = true
+                pi++
+                star_pi = pi
+                star_si = si
+                continue
+            }
+            if pc == '?' {
+                pi++
+                si = utf8_next(seg, si)
+                continue
+            }
+            if pc == '[' {
+                let matched, next_pi = glob_match_class(pat, pi, seg[si])
+                if next_pi > pi {
+                    if matched {
+                        pi = next_pi
+                        si++
+                        continue
+                    }
+                    // Class parsed validly and did not match; fall through to backtrack
+                    if has_star {
+                        star_si++
+                        si = star_si
+                        pi = star_pi
+                        continue
+                    }
+                    return false
+                }
+            }
+            if pc == seg[si] {
+                pi++
+                si++
+                continue
+            }
+        }
+        if has_star {
+            star_si++
+            si = star_si
+            pi = star_pi
+            continue
+        }
+        return false
+    }
+    while pi < pn && pat[pi] == '*' : pi++
+    return pi == pn
+}
+
+fn utf8_next(data: local &[u8], at: uint) uint $inline {
+    let i = at + 1
+    while i < data.length && (data[i] & 0xc0) == 0x80 : i++
+    return i
+}
+
+// Matches `[abc]`, `[a-z]`, `[!a]`/`[^a]`. Returns (matched, next_pi); next_pi == at when unclosed.
+fn glob_match_class(pat: local &[u8], at: uint, ch: u8) (bool, uint) {
+    let n = pat.length
+    let i = at + 1
+    if i >= n : return (false, at)
+    let negate = false
+    if pat[i] == '!' || pat[i] == '^' {
+        negate = true
+        i++
+    }
+    let matched = false
+    let first = true
+    while i < n {
+        if pat[i] == ']' && !first {
+            return (negate ? !matched : matched, i + 1)
+        }
+        first = false
+        let lo = pat[i]
+        if i + 2 < n && pat[i + 1] == '-' && pat[i + 2] != ']' {
+            let hi = pat[i + 2]
+            if ch >= lo && ch <= hi : matched = true
+            i += 3
+        } else {
+            if ch == lo : matched = true
+            i++
+        }
+    }
+    return (false, at)
+}
+
+// Formats an unsigned integer into a stack buffer and returns its slice
+fn format_uint(buf: local mut &[u8], value: uint) local &[u8] {
+    let pos = buf.length
+    let v = value
+    if v == 0 {
+        pos--
+        buf[pos] = '0'
+        return buf.view(pos, 1)
+    }
+    while v > 0 {
+        pos--
+        buf[pos] = ('0' + (v % 10)).to(u8)
+        v /= 10
+    }
+    return buf.view(pos, buf.length - pos)
 }
 
 // Returns the target of a symlink

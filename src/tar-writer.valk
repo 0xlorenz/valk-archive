@@ -1,9 +1,12 @@
 use valk.io
 use valk.fs
+use valk.mem
 use valk.compress
 
 // The largest value an 11-digit octal field holds
 value OCTAL_MAX (0c77777777777)
+// The largest value a 7-digit octal field (uid/gid) holds
+value OCTAL7_MAX (0c7777777)
 
 /// Writes a TAR archive in the PAX format — uncompressed, gzip-compressed or
 /// Zstandard-compressed — to any `io.Writer`.
@@ -22,6 +25,7 @@ value OCTAL_MAX (0c77777777777)
     - output: Output
     - compressor: ?compress.Compressor (null)
     - file: ?fs.FileStream (null)
+    - mem_buf: ?ByteBuffer (null)
     - closed: bool (false)
     // Reusable scratch buffers to avoid per-entry allocations
     - header_buf: mut &[u8] ([u8]{ 0 x 512 })
@@ -48,6 +52,24 @@ value OCTAL_MAX (0c77777777777)
         return TarWriter { output: Output { out: compressor }, compressor: compressor }
     }
 
+    /// Writes an uncompressed or gzip-compressed TAR archive into an in-memory buffer;
+    /// retrieve the archive with `to_bytes` or `to_buffer`.
+    + static fn in_memory(gzip: bool (false), level: ?uint (null), capacity: uint (0)) TarWriter {
+        let buf = ByteBuffer.new(capacity)
+        let writer = TarWriter.new(buf, gzip, level)
+        writer.mem_buf = buf
+        return writer
+    }
+
+    /// Writes a Zstandard-compressed TAR archive into an in-memory buffer; retrieve the
+    /// archive with `to_bytes` or `to_buffer`.
+    + static fn in_memory_zstd(level: uint (3), capacity: uint (0)) TarWriter {
+        let buf = ByteBuffer.new(capacity)
+        let writer = TarWriter.new_zstd(buf, level)
+        writer.mem_buf = buf
+        return writer
+    }
+
     /// Creates the file at `path`, or replaces it, and writes a TAR archive to it.
     ///
     /// A path that ends in `.gz` or `.tgz` gets a gzip-compressed archive; `.zst` or `.tzst`
@@ -55,12 +77,64 @@ value OCTAL_MAX (0c77777777777)
     /// level. `close` closes the file.
     + static fn create(path: String, level: ?uint (null)) TarWriter !Error {
         let file = fs.stream(path, fs.OpenOptions { read: false, write: fs.WriteMode.truncate, create: true }) ! throw .io("Cannot create '" + path + "'")
-        let lower = path.lower()
-        let writer = lower.ends_with(".zst") || lower.ends_with(".tzst")
+        let fmt = format_from_path(path)
+        let writer = fmt == Format.tar_zst
             ? TarWriter.new_zstd(file, level ?? 3)
-            : TarWriter.new(file, lower.ends_with(".gz") || lower.ends_with(".tgz"), level)
+            : TarWriter.new(file, fmt == Format.tar_gz, level)
         writer.file = file
         return writer
+    }
+
+    /// Reuses this writer and its internal buffers to write a new TAR archive to `out`.
+    + fn reset(out: io.Writer, gzip: bool (false), level: ?uint (null)) {
+        let file = this.file
+        this.file = null
+        if isset(file) : file.close() _
+        this.mem_buf = null
+        this.closed = false
+        this.output.buffer.clear()
+        this.output.offset = 0
+        if gzip {
+            let compressor = compress.Compressor.new(out, compress.Format.gzip, level)
+            this.compressor = compressor
+            this.output.out = compressor
+        } else {
+            this.compressor = null
+            this.output.out = out
+        }
+    }
+
+    /// Reuses this writer and its internal buffers to write a new Zstandard-compressed TAR
+    /// archive to `out`.
+    + fn reset_zstd(out: io.Writer, level: uint (3)) {
+        let file = this.file
+        this.file = null
+        if isset(file) : file.close() _
+        this.mem_buf = null
+        this.closed = false
+        this.output.buffer.clear()
+        this.output.offset = 0
+        let compressor = compress.Compressor.new(out, compress.Format.zstd, level)
+        this.compressor = compressor
+        this.output.out = compressor
+    }
+
+    /// Finishes an in-memory archive (created with `in_memory` or `in_memory_zstd`) and
+    /// returns its bytes without copying.
+    + fn to_bytes() String !Error {
+        let buf = this.mem_buf ?? throw .io("to_bytes requires a TarWriter created with in_memory or in_memory_zstd")
+        this.close() !>
+        this.mem_buf = null
+        return buf.into_string()
+    }
+
+    /// Finishes an in-memory archive (created with `in_memory` or `in_memory_zstd`) and
+    /// returns its `ByteBuffer`.
+    + fn to_buffer() ByteBuffer !Error {
+        let buf = this.mem_buf ?? throw .io("to_buffer requires a TarWriter created with in_memory or in_memory_zstd")
+        this.close() !>
+        this.mem_buf = null
+        return buf
     }
 
     /// Adds a file with the contents `data`.
@@ -68,7 +142,7 @@ value OCTAL_MAX (0c77777777777)
     /// Throws `unsafe_path` for a name that `extract` would refuse: empty, absolute or with a
     /// `..` component.
     + fn add(name: String, data: local &[u8], options: Options (Options{})) !Error {
-        this.header(name, '0', data.length, mode_of(options, EntryKind.file), options.mtime, "") !>
+        this.header(name, '0', data.length, mode_of(options, EntryKind.file), "", options) !>
         this.output.put(data) !>
         this.pad(data.length) !>
     }
@@ -78,19 +152,19 @@ value OCTAL_MAX (0c77777777777)
     /// TAR needs the size before the contents. Throws `io` when the source ends early; the
     /// archive cannot be used then.
     + fn add_from(name: String, source: io.Reader, size: uint, options: Options (Options{})) !Error {
-        this.header(name, '0', size, mode_of(options, EntryKind.file), options.mtime, "") !>
+        this.header(name, '0', size, mode_of(options, EntryKind.file), "", options) !>
         copy_exact_buf(source, this.output, size, false, this.get_copy_buf()) !>
         this.pad(size) !>
     }
 
     /// Adds a directory.
     + fn add_dir(name: String, options: Options (Options{})) !Error {
-        this.header(name, '5', 0, mode_of(options, EntryKind.directory), options.mtime, "") !>
+        this.header(name, '5', 0, mode_of(options, EntryKind.directory), "", options) !>
     }
 
     /// Adds a symlink that points to `target`.
     + fn add_symlink(name: String, target: String, options: Options (Options{})) !Error {
-        this.header(name, '2', 0, mode_of(options, EntryKind.symlink), options.mtime, target) !>
+        this.header(name, '2', 0, mode_of(options, EntryKind.symlink), target, options) !>
     }
 
     /// Adds a hard link pointing to an earlier archive entry named `target`.
@@ -98,7 +172,12 @@ value OCTAL_MAX (0c77777777777)
     /// Throws `unsafe_path` for a name or target that `extract` would refuse.
     + fn add_hardlink(name: String, target: String, options: Options (Options{})) !Error {
         check_new_name(target) !>
-        this.header(name, '1', 0, mode_of(options, EntryKind.hardlink), options.mtime, clean_name(target)) !>
+        this.header(name, '1', 0, mode_of(options, EntryKind.hardlink), clean_name(target), options) !>
+    }
+
+    /// Adds a named pipe (FIFO) entry.
+    + fn add_fifo(name: String, options: Options (Options{})) !Error {
+        this.header(name, '6', 0, mode_of(options, EntryKind.fifo), "", options) !>
     }
 
     /// Ends the archive and writes what is left; closes the file that `create` opened.
@@ -145,12 +224,13 @@ value OCTAL_MAX (0c77777777777)
         if padding > 0 : this.output.put(this.zero_block.view(0, padding)) !>
     }
 
-    fn header(name: String, type: u8, size: uint, mode: u32, mtime_option: ?int, link: String) !Error {
+    fn header(name: String, type: u8, size: uint, mode: u32, link: String, options: Options) !Error {
         if this.closed : throw .io("The archive is closed")
         check_new_name(name) !>
         let path = clean_name(name)
         if type == '5' : path = path + "/"
-        let mtime = mtime_option ?? now_seconds()
+        let mtime = options.mtime ?? now_seconds()
+        let mtime_nsec = options.mtime_nsec < 1000000000 ? options.mtime_nsec : 0
         let pax = this.pax_buf
         pax.clear()
         // ustar splits a long name into a prefix and a name at a slash
@@ -175,22 +255,54 @@ value OCTAL_MAX (0c77777777777)
         }
         let size_field = size
         if size > OCTAL_MAX {
-            add_pax(pax, "size", size.to(String))
+            let sbuf = [u8]{ 0 x 24 }
+            add_pax(pax, "size", format_uint(sbuf, size))
             size_field = 0
         }
         let mtime_field: uint = 0
-        if mtime < 0 || mtime > OCTAL_MAX {
-            add_pax(pax, "mtime", mtime.to(String))
+        if mtime < 0 || mtime > OCTAL_MAX || mtime_nsec != 0 {
+            let tbuf = [u8]{ 0 x 40 }
+            add_pax(pax, "mtime", format_pax_time(tbuf, mtime, mtime_nsec))
+            if mtime >= 0 && mtime <= OCTAL_MAX : mtime_field = mtime.to(uint)
         } else {
             mtime_field = mtime.to(uint)
         }
+        let uid_field = options.uid
+        if uid_field > OCTAL7_MAX {
+            let ubuf = [u8]{ 0 x 24 }
+            add_pax(pax, "uid", format_uint(ubuf, uid_field))
+            uid_field = 0
+        }
+        let gid_field = options.gid
+        if gid_field > OCTAL7_MAX {
+            let gbuf = [u8]{ 0 x 24 }
+            add_pax(pax, "gid", format_uint(gbuf, gid_field))
+            gid_field = 0
+        }
+        let uname_field = options.uname
+        if uname_field.length > 32 || !is_ascii(uname_field) {
+            add_pax(pax, "uname", uname_field)
+            uname_field = uname_field.range(0, 32)
+        }
+        let gname_field = options.gname
+        if gname_field.length > 32 || !is_ascii(gname_field) {
+            add_pax(pax, "gname", gname_field)
+            gname_field = gname_field.range(0, 32)
+        }
+        let custom_pax = options.pax
+        if isset(custom_pax) {
+            each custom_pax as v, k {
+                if k.length == 0 || k.contains_byte('=') || k.contains_byte('\n') || k.contains_byte(0) : continue
+                add_pax(pax, k, v)
+            }
+        }
         if pax.length > 0 {
-            fill_header_block(this.header_buf, "././@PaxHeader", 'x', pax.length, 0c644, mtime_field, "", "")
+            fill_header_block(this.header_buf, "././@PaxHeader", 'x', pax.length, 0c644, mtime_field, "", "", 0, 0, "", "")
             this.output.put(this.header_buf) !>
             this.output.put(pax.view()) !>
             this.pad(pax.length) !>
         }
-        fill_header_block(this.header_buf, short, type, size_field, mode, mtime_field, link_field, prefix)
+        fill_header_block(this.header_buf, short, type, size_field, mode, mtime_field, link_field, prefix, uid_field, gid_field, uname_field, gname_field)
         this.output.put(this.header_buf) !>
     }
 }
@@ -207,12 +319,23 @@ fn split_ustar(path: String) ?String {
     return null
 }
 
-// "<length> <key>=<value>\n", where the length counts itself
-fn add_pax(out: ByteBuffer, key: String, value: String) {
+fn uint_digits(n: uint) uint $inline {
+    let d: uint = 1
+    let v = n
+    while v >= 10 {
+        v /= 10
+        d++
+    }
+    return d
+}
+
+// "<length> <key>=<value>\n", where the length counts itself (zero temporary String allocations)
+fn add_pax(out: ByteBuffer, key: local &[u8], value: local &[u8]) {
     let base = key.length + value.length + 3
-    let length = base + base.to(String).length
-    if length.to(String).length + base != length : length = base + length.to(String).length
-    out.write(length.to(String))
+    let length = base + uint_digits(base)
+    if uint_digits(length) + base != length : length = base + uint_digits(length)
+    let len_buf = [u8]{ 0 x 24 }
+    out.write(format_uint(len_buf, length))
     out.write_byte(' ')
     out.write(key)
     out.write_byte('=')
@@ -220,16 +343,51 @@ fn add_pax(out: ByteBuffer, key: String, value: String) {
     out.write_byte('\n')
 }
 
-fn fill_header_block(block: local mut &[u8], name: String, type: u8, size: uint, mode: u32, mtime: uint, link: String, prefix: String) {
-    let z: uint = 0
-    while z < 512 {
-        block[z] = 0
-        z++
+// Formats `(sec, nsec)` into a stack buffer for PAX `mtime`
+fn format_pax_time(buf: local mut &[u8], sec: int, nsec: u32) local &[u8] {
+    let pos: uint = 0
+    let abs_sec: uint = 0
+    let frac: u32 = nsec
+    if sec < 0 {
+        buf[pos] = '-'
+        pos++
+        if frac > 0 {
+            // sec + nsec*1e-9 = -((-sec - 1) + (1e9 - nsec)*1e-9)
+            abs_sec = (-(sec + 1)).to(uint)
+            frac = 1000000000 - frac
+        } else {
+            abs_sec = sec == int.$min ? (int.$max.to(uint) + 1) : (-sec).to(uint)
+        }
+    } else {
+        abs_sec = sec.to(uint)
     }
+    let num_buf = [u8]{ 0 x 24 }
+    let digits = format_uint(num_buf, abs_sec)
+    mem.copy(digits, buf.view(pos, digits.length))
+    pos += digits.length
+    if frac > 0 {
+        buf[pos] = '.'
+        pos++
+        let f = frac
+        let d: uint = 9
+        while d > 0 {
+            d--
+            buf[pos + d] = ('0' + (f % 10)).to(u8)
+            f /= 10
+        }
+        let end = pos + 9
+        while end > pos + 1 && buf[end - 1] == '0' : end--
+        pos = end
+    }
+    return buf.view(0, pos)
+}
+
+fn fill_header_block(block: local mut &[u8], name: String, type: u8, size: uint, mode: u32, mtime: uint, link: String, prefix: String, uid: uint, gid: uint, uname: String, gname: String) {
+    mem.clear(block)
     put_text(block, 0, 100, name)
     put_octal(block, 100, 8, mode)
-    put_octal(block, 108, 8, 0)
-    put_octal(block, 116, 8, 0)
+    put_octal(block, 108, 8, uid)
+    put_octal(block, 116, 8, gid)
     put_octal(block, 124, 12, size)
     put_octal(block, 136, 12, mtime)
     block[156] = type
@@ -237,6 +395,8 @@ fn fill_header_block(block: local mut &[u8], name: String, type: u8, size: uint,
     put_text(block, 257, 6, "ustar")
     block[263] = '0'
     block[264] = '0'
+    put_text(block, 265, 32, uname)
+    put_text(block, 297, 32, gname)
     put_octal(block, 329, 8, 0)
     put_octal(block, 337, 8, 0)
     put_text(block, 345, 155, prefix)

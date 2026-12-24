@@ -13,7 +13,9 @@ Namespaces: [main](#main)
 // Compression algorithm used when writing ZIP entries with `Options.compress` enabled.
 + enum Compression { deflate, zstd }
 // What an archive entry is.
-+ enum EntryKind { file, directory, symlink, hardlink, other }
++ enum EntryKind { file, directory, symlink, hardlink, fifo, other }
+// Archive container format.
++ enum Format { zip, tar, tar_gz, tar_zst }
 // What extraction does when a destination file already exists.
 + enum Overwrite { replace, skip, error }
 ```
@@ -26,6 +28,10 @@ Compression algorithm used when writing ZIP entries with `Options.compress` enab
 
 What an archive entry is.
 
+### Format
+
+Archive container format.
+
 ### Overwrite
 
 What extraction does when a destination file already exists.
@@ -33,22 +39,48 @@ What extraction does when a destination file already exists.
 ## Functions for 'main'
 
 ```js
-// Creates an archive at `path` with everything below the directory `dir`, named relative to it.
-+ fn create(path: String, dir: String, options: Options (Options{}), filter: ?fn(String)(bool) (null)) void !Error
+// Creates an archive at `path` with everything below the directory `dir`, named relative to it (optionally after `prefix`).
++ fn create(path: String, dir: String, options: Options (Options{}), filter: ?local fn(String)(bool) (null), prefix: String ("")) void !Error
+// Detects the archive format from `data` by magic bytes, TAR header checksum, or trailing ZIP EOCD record (for self-extracting / prefixed ZIP archives).
++ fn detect(data: local &[u8]) ?Format
+// Detects the archive format of the file at `path` by inspecting its leading bytes (and trailing bytes for self-extracting / prefixed ZIP archives).
++ fn detect_file(path: String) ?Format !Error
 // Extracts the ZIP or TAR archive at `path` into the directory `dir`, which is created when missing.
 + fn extract(path: String, dir: String, options: ExtractOptions (ExtractOptions{})) void !Error
+// Extracts an in-memory ZIP or TAR archive into the directory `dir`, which is created when missing. Format is recognized by its contents, matching `extract`.
++ fn extract_bytes(data: &[u8], dir: String, options: ExtractOptions (ExtractOptions{})) void !Error
+// Detects the archive format from a file path's extension (`.zip`, `.tar`, `.tar.gz`, `.tgz`, `.tar.zst`, `.tzst`), case-insensitively. Returns `null` for other extensions.
++ fn format_from_path(path: local &[u8]) ?Format
+// Returns whether an archive path matches `pattern` (using `/` separators).
++ fn glob_match(pattern: local &[u8], path: local &[u8]) bool
 // Lists all entries in the ZIP or TAR archive at `path`.
 + fn list(path: String) Array[Entry] !Error
+// Lists all entries in an in-memory ZIP or TAR archive. Format is recognized by its contents, matching `list`.
++ fn list_bytes(data: &[u8]) Array[Entry] !Error
 ```
 
 ### create
 
 Creates an archive at `path` with everything below the directory `dir`, named relative to
-it.
+it (optionally after `prefix`).
 
 The format follows the extension: `.zip`, `.tar`, `.tar.gz` / `.tgz` for a gzip-compressed
 TAR, or `.tar.zst` / `.tzst` for a Zstandard-compressed TAR. Throws `unsupported` for any
-other extension. Optional `options` and `filter` are forwarded to `Writer.add_tree`.
+other extension. Optional `options`, `filter`, and `prefix` are forwarded to `Writer.add_tree`.
+
+### detect
+
+Detects the archive format from `data` by magic bytes, TAR header checksum, or trailing
+ZIP EOCD record (for self-extracting / prefixed ZIP archives).
+
+Returns `null` when the bytes do not match a supported format.
+
+### detect_file
+
+Detects the archive format of the file at `path` by inspecting its leading bytes (and
+trailing bytes for self-extracting / prefixed ZIP archives).
+
+Returns `null` when the file does not match a supported format.
 
 ### extract
 
@@ -63,14 +95,36 @@ is written; a TAR archive is read as a stream, so the entries before an unsafe o
 already written.
 
 Files get their mode without setuid, setgid, sticky and group or other write bits, and
-always owner read and write. See `ExtractOptions` for limits, `preserve_mtime`,
-`strip_components`, `overwrite`, link policies, and filtering.
+always owner read and write. See `ExtractOptions` for limits, `preserve_permissions`,
+`preserve_mtime`, `strip_components`, `overwrite`, link policies, globs, and filtering.
+
+### extract_bytes
+
+Extracts an in-memory ZIP or TAR archive into the directory `dir`, which is created when
+missing. Format is recognized by its contents, matching `extract`.
+
+### format_from_path
+
+Detects the archive format from a file path's extension (`.zip`, `.tar`, `.tar.gz`,
+`.tgz`, `.tar.zst`, `.tzst`), case-insensitively. Returns `null` for other extensions.
+
+### glob_match
+
+Returns whether an archive path matches `pattern` (using `/` separators).
+
+Supports `*` (any characters within one path segment), `**` (zero or more path segments),
+`?` (one character within a segment), and character classes `[abc]`, `[a-z]`, `[!a]`/`[^a]`.
 
 ### list
 
 Lists all entries in the ZIP or TAR archive at `path`.
 
 The format is recognized by its contents, matching `extract`.
+
+### list_bytes
+
+Lists all entries in an in-memory ZIP or TAR archive. Format is recognized by its
+contents, matching `list`.
 
 ## Classes for 'main'
 
@@ -81,7 +135,11 @@ The format is recognized by its contents, matching `extract`.
     + comment: String
     // ZIP: the size of the stored data, compressed or not. TAR: the same as `size`.
     + compressed_size: uint
-    // TAR: numeric group ID of the owner; 0 for ZIP entries.
+    // ZIP: the CRC-32 checksum of the uncompressed data; 0 for TAR entries.
+    + crc: u32
+    // ZIP: raw central directory extra field bytes; empty for TAR entries or when unset.
+    + extra: &[u8]
+    // Numeric group ID of the owner (TAR headers/PAX, or ZIP `0x7875` extra field); 0 when unset.
     + gid: uint
     // TAR: owner group name; empty for ZIP entries or when unset.
     + gname: String
@@ -89,27 +147,39 @@ The format is recognized by its contents, matching `extract`.
     + kind: EntryKind
     // The target of a symlink or hard link; empty otherwise.
     + link: String
+    // ZIP: the compression method (0 = stored, 8 = deflate, 93 = zstd); 0 for TAR entries.
+    + method: uint
     // The permission bits, such as `0c644`.
     + mode: u32
     // The modification time in seconds since the Unix epoch.
     + mtime: int
+    // Sub-second modification time in nanoseconds (`0..999_999_999`), from TAR PAX or ZIP NTFS timestamps.
+    + mtime_nsec: u32
     // The path inside the archive, with `/` between components and no trailing `/`.
     + name: String
+    // TAR: merged PAX extended attributes for this entry, or `null` when none were present.
+    + pax: ?Map[String]
     // The size of the contents in bytes; 0 for directories and links.
     + size: uint
-    // TAR: numeric user ID of the owner; 0 for ZIP entries.
+    // Numeric user ID of the owner (TAR headers/PAX, or ZIP `0x7875` extra field); 0 when unset.
     + uid: uint
     // TAR: owner user name; empty for ZIP entries or when unset.
     + uname: String
 
+    // Looks up a ZIP extra field payload by 16-bit header `id`, returning `null` if absent.
+    + fn extra_field(id: u16) ?&[u8]
     // Whether this is a directory.
     + fn is_dir() bool
+    // Whether this is a TAR named pipe (FIFO).
+    + fn is_fifo() bool
     // Whether this is a regular file.
     + fn is_file() bool
     // Whether this is a TAR hard link.
     + fn is_hardlink() bool
     // Whether this is a symbolic link.
     + fn is_symlink() bool
+    // Looks up a TAR PAX attribute by `key`, returning `null` if absent.
+    + fn pax_attr(key: String) ?String
 }
 ```
 
@@ -125,9 +195,17 @@ ZIP: the entry comment; empty for TAR entries or when unset.
 
 ZIP: the size of the stored data, compressed or not. TAR: the same as `size`.
 
+#### crc
+
+ZIP: the CRC-32 checksum of the uncompressed data; 0 for TAR entries.
+
+#### extra
+
+ZIP: raw central directory extra field bytes; empty for TAR entries or when unset.
+
 #### gid
 
-TAR: numeric group ID of the owner; 0 for ZIP entries.
+Numeric group ID of the owner (TAR headers/PAX, or ZIP `0x7875` extra field); 0 when unset.
 
 #### gname
 
@@ -141,6 +219,10 @@ What the entry is: a file, a directory, a link or something else.
 
 The target of a symlink or hard link; empty otherwise.
 
+#### method
+
+ZIP: the compression method (0 = stored, 8 = deflate, 93 = zstd); 0 for TAR entries.
+
 #### mode
 
 The permission bits, such as `0c644`.
@@ -149,9 +231,17 @@ The permission bits, such as `0c644`.
 
 The modification time in seconds since the Unix epoch.
 
+#### mtime_nsec
+
+Sub-second modification time in nanoseconds (`0..999_999_999`), from TAR PAX or ZIP NTFS timestamps.
+
 #### name
 
 The path inside the archive, with `/` between components and no trailing `/`.
+
+#### pax
+
+TAR: merged PAX extended attributes for this entry, or `null` when none were present.
 
 #### size
 
@@ -159,15 +249,23 @@ The size of the contents in bytes; 0 for directories and links.
 
 #### uid
 
-TAR: numeric user ID of the owner; 0 for ZIP entries.
+Numeric user ID of the owner (TAR headers/PAX, or ZIP `0x7875` extra field); 0 when unset.
 
 #### uname
 
 TAR: owner user name; empty for ZIP entries or when unset.
 
+#### extra_field
+
+Looks up a ZIP extra field payload by 16-bit header `id`, returning `null` if absent.
+
 #### is_dir
 
 Whether this is a directory.
+
+#### is_fifo
+
+Whether this is a TAR named pipe (FIFO).
 
 #### is_file
 
@@ -180,6 +278,10 @@ Whether this is a TAR hard link.
 #### is_symlink
 
 Whether this is a symbolic link.
+
+#### pax_attr
+
+Looks up a TAR PAX attribute by `key`, returning `null` if absent.
 
 ```js
 // Thrown when an archive cannot be read, written or extracted.
@@ -217,18 +319,26 @@ Thrown when an archive cannot be read, written or extracted.
     + allow_hardlinks: bool
     // Whether symbolic links may be extracted; when `false`, symlinks throw `unsafe_path`.
     + allow_symlinks: bool
+    // Optional glob patterns; matching entries are skipped.
+    + exclude: ?Array[String]
     // Optional predicate; only entries for which it returns `true` are extracted.
     + filter: ?fn(Entry)(bool)
+    // Optional glob patterns (`*`, `**`, `?`, `[a-z]`); when non-empty, only matching entries are extracted.
+    + include: ?Array[String]
     // Maximum number of entries to process; 0 means unlimited. Defaults to 100,000.
     + max_entries: uint
     // Maximum uncompressed bytes for a single file; 0 means unlimited.
     + max_file_size: uint
+    // Maximum uncompressed-to-compressed ratio (e.g. `100` for 100:1) to guard against decompression bombs; 0 means unlimited.
+    + max_ratio: uint
     // Maximum total uncompressed bytes to write across all entries; 0 means unlimited. Defaults to 1 GiB.
     + max_total_size: uint
     // What to do when a destination file already exists (`replace` by default).
     + overwrite: Overwrite
     // Restore each extracted file's modification time from the archive when positive.
     + preserve_mtime: bool
+    // Restore sanitized permission bits on extracted files and directories (`true` by default).
+    + preserve_permissions: bool
     // Drop this many leading path components from each entry name; entries with no remaining components are skipped.
     + strip_components: uint
 }
@@ -254,9 +364,18 @@ Whether TAR hard links may be extracted; when `false`, hard links throw `unsafe_
 
 Whether symbolic links may be extracted; when `false`, symlinks throw `unsafe_path`.
 
+#### exclude
+
+Optional glob patterns; matching entries are skipped.
+
 #### filter
 
 Optional predicate; only entries for which it returns `true` are extracted.
+
+#### include
+
+Optional glob patterns (`*`, `**`, `?`, `[a-z]`); when non-empty, only matching entries
+are extracted.
 
 #### max_entries
 
@@ -265,6 +384,11 @@ Maximum number of entries to process; 0 means unlimited. Defaults to 100,000.
 #### max_file_size
 
 Maximum uncompressed bytes for a single file; 0 means unlimited.
+
+#### max_ratio
+
+Maximum uncompressed-to-compressed ratio (e.g. `100` for 100:1) to guard against
+decompression bombs; 0 means unlimited.
 
 #### max_total_size
 
@@ -278,6 +402,10 @@ What to do when a destination file already exists (`replace` by default).
 #### preserve_mtime
 
 Restore each extracted file's modification time from the archive when positive.
+
+#### preserve_permissions
+
+Restore sanitized permission bits on extracted files and directories (`true` by default).
 
 #### strip_components
 
@@ -293,12 +421,26 @@ components are skipped.
     + compress: bool
     // ZIP only: compression algorithm when `compress` is set (`deflate` by default, or `zstd`).
     + compression: Compression
+    // ZIP only: custom raw extra field bytes (each record: u16 id, u16 size, payload).
+    + extra: &[u8]
+    // TAR only: numeric owner group ID.
+    + gid: uint
+    // TAR only: owner group name.
+    + gname: String
     // ZIP only: the compression level, from 1 (fastest) to 9 (smallest).
     + level: uint
     // The permission bits; 0 means `0c644` for files, `0c755` for directories and `0c777` for symlinks (or the file's mode from disk in `add_file` and `add_tree`).
     + mode: u32
     // The modification time in seconds since the Unix epoch; `null` means now (or the file's modification time from disk in `add_file` and `add_tree`).
     + mtime: ?int
+    // Sub-second modification time in nanoseconds (`0..999_999_999`); written in TAR PAX `mtime` and ZIP NTFS `0x000a` extra fields when non-zero.
+    + mtime_nsec: u32
+    // TAR only: custom PAX extended header attributes for this entry.
+    + pax: ?Map[String]
+    // TAR only: numeric owner user ID.
+    + uid: uint
+    // TAR only: owner user name.
+    + uname: String
 }
 ```
 
@@ -322,6 +464,18 @@ ZIP only: compress the contents. A file that does not get smaller is stored as i
 
 ZIP only: compression algorithm when `compress` is set (`deflate` by default, or `zstd`).
 
+#### extra
+
+ZIP only: custom raw extra field bytes (each record: u16 id, u16 size, payload).
+
+#### gid
+
+TAR only: numeric owner group ID.
+
+#### gname
+
+TAR only: owner group name.
+
 #### level
 
 ZIP only: the compression level, from 1 (fastest) to 9 (smallest).
@@ -335,6 +489,23 @@ symlinks (or the file's mode from disk in `add_file` and `add_tree`).
 
 The modification time in seconds since the Unix epoch; `null` means now (or the file's
 modification time from disk in `add_file` and `add_tree`).
+
+#### mtime_nsec
+
+Sub-second modification time in nanoseconds (`0..999_999_999`); written in TAR PAX
+`mtime` and ZIP NTFS `0x000a` extra fields when non-zero.
+
+#### pax
+
+TAR only: custom PAX extended header attributes for this entry.
+
+#### uid
+
+TAR only: numeric owner user ID.
+
+#### uname
+
+TAR only: owner user name.
 
 ```js
 // Reads the contents of the current TAR entry; returned by `TarReader.stream`.
@@ -355,6 +526,10 @@ Fills `buf` with the next bytes of the entry and returns the count; 0 at the end
 ```js
 // Reads a TAR archive entry by entry from any `io.Reader`, uncompressed, gzip-compressed or Zstandard-compressed.
 + class TarReader {
+    // Maximum uncompressed bytes allowed when decompressing a gzip or Zstandard archive; 0 means no extra cap beyond `max_zstd_size`.
+    + max_decompressed_size: uint
+    // Maximum decompression ratio (e.g. `100` for 100:1) for compressed TAR streams, checked once more than 64 KiB has been decompressed; 0 means unlimited.
+    + max_ratio: uint
     // Maximum uncompressed bytes allowed when decompressing a Zstandard archive; 0 means unlimited. Defaults to 1 GiB.
     + max_zstd_size: uint
 
@@ -376,6 +551,10 @@ Fills `buf` with the next bytes of the entry and returns the count; 0 at the end
     + fn read_in(out: local mut &[u8]) uint !Error
     // Writes the contents of the current entry to `out` and returns the bytes written.
     + fn read_into(out: Writer, max_size: uint (0)) uint !Error
+    // Reuses this reader and its internal buffers for a new `source`.
+    + fn reset(source: Reader) void
+    // Reuses this reader and its internal buffers for a new in-memory TAR archive.
+    + fn reset_bytes(data: &[u8]) void
     // Returns an `io.Reader` over the contents of the current entry.
     + fn stream() TarEntryReader
 }
@@ -398,6 +577,16 @@ while true {
     if entry.is_file() : println(entry.name + ": " + tar.read() ! panic(E.message))
 }
 ```
+
+#### max_decompressed_size
+
+Maximum uncompressed bytes allowed when decompressing a gzip or Zstandard archive;
+0 means no extra cap beyond `max_zstd_size`.
+
+#### max_ratio
+
+Maximum decompression ratio (e.g. `100` for 100:1) for compressed TAR streams, checked
+once more than 64 KiB has been decompressed; 0 means unlimited.
 
 #### max_zstd_size
 
@@ -462,6 +651,16 @@ Writes the contents of the current entry to `out` and returns the bytes written.
 
 `max_size` limits the bytes written (0 means unlimited); throws `format` if exceeded.
 
+#### reset
+
+Reuses this reader and its internal buffers for a new `source`.
+
+Preserves configured limits (`max_zstd_size`, `max_decompressed_size`, `max_ratio`).
+
+#### reset_bytes
+
+Reuses this reader and its internal buffers for a new in-memory TAR archive.
+
 #### stream
 
 Returns an `io.Reader` over the contents of the current entry.
@@ -475,6 +674,8 @@ It reads nothing more once `next` is called.
     + fn add(name: String, data: local &[u8], options: Options (Options{})) void !Error
     // Adds a directory.
     + fn add_dir(name: String, options: Options (Options{})) void !Error
+    // Adds a named pipe (FIFO) entry.
+    + fn add_fifo(name: String, options: Options (Options{})) void !Error
     // Adds the file or directory at `path` under `name`, with its mode and modification time.
     + fn add_file(path: String, name: String, options: Options (Options{})) void !Error
     // Adds a file of exactly `size` bytes read from `source`, in pieces.
@@ -484,15 +685,27 @@ It reads nothing more once `next` is called.
     // Adds a symlink that points to `target`.
     + fn add_symlink(name: String, target: String, options: Options (Options{})) void !Error
     // Adds everything below the directory `dir`, with names relative to it after `prefix`.
-    + fn add_tree(dir: String, prefix: String (""), options: Options (Options{}), filter: ?fn(String)(bool) (null)) void !Error
+    + fn add_tree(dir: String, prefix: String (""), options: Options (Options{}), filter: ?local fn(String)(bool) (null)) void !Error
     // Ends the archive and writes what is left; closes the file that `create` opened.
     + fn close() void !Error
     // Creates the file at `path`, or replaces it, and writes a TAR archive to it.
     + static fn create(path: String, level: ?uint (null)) TarWriter !Error
+    // Writes an uncompressed or gzip-compressed TAR archive into an in-memory buffer; retrieve the archive with `to_bytes` or `to_buffer`.
+    + static fn in_memory(gzip: bool (false), level: ?uint (null), capacity: uint (0)) TarWriter
+    // Writes a Zstandard-compressed TAR archive into an in-memory buffer; retrieve the archive with `to_bytes` or `to_buffer`.
+    + static fn in_memory_zstd(level: uint (3), capacity: uint (0)) TarWriter
     // Writes a TAR archive to `out`, gzip-compressed when `gzip` is set.
     + static fn new(out: Writer, gzip: bool (false), level: ?uint (null)) TarWriter
     // Writes a Zstandard-compressed TAR archive to `out` at `level` (0 stores, 1 is fastest, 9 is smallest), streaming in O(1) memory.
     + static fn new_zstd(out: Writer, level: uint (3)) TarWriter
+    // Reuses this writer and its internal buffers to write a new TAR archive to `out`.
+    + fn reset(out: Writer, gzip: bool (false), level: ?uint (null)) void
+    // Reuses this writer and its internal buffers to write a new Zstandard-compressed TAR archive to `out`.
+    + fn reset_zstd(out: Writer, level: uint (3)) void
+    // Finishes an in-memory archive (created with `in_memory` or `in_memory_zstd`) and returns its `ByteBuffer`.
+    + fn to_buffer() ByteBuffer !Error
+    // Finishes an in-memory archive (created with `in_memory` or `in_memory_zstd`) and returns its bytes without copying.
+    + fn to_bytes() String !Error
 }
 ```
 
@@ -522,6 +735,10 @@ Throws `unsafe_path` for a name that `extract` would refuse: empty, absolute or 
 #### add_dir
 
 Adds a directory.
+
+#### add_fifo
+
+Adds a named pipe (FIFO) entry.
 
 #### add_file
 
@@ -576,6 +793,16 @@ A path that ends in `.gz` or `.tgz` gets a gzip-compressed archive; `.zst` or `.
 gets a Zstandard-compressed archive. Optional `level` overrides the default compression
 level. `close` closes the file.
 
+#### in_memory
+
+Writes an uncompressed or gzip-compressed TAR archive into an in-memory buffer;
+retrieve the archive with `to_bytes` or `to_buffer`.
+
+#### in_memory_zstd
+
+Writes a Zstandard-compressed TAR archive into an in-memory buffer; retrieve the
+archive with `to_bytes` or `to_buffer`.
+
 #### new
 
 Writes a TAR archive to `out`, gzip-compressed when `gzip` is set.
@@ -589,6 +816,25 @@ Writes a Zstandard-compressed TAR archive to `out` at `level` (0 stores, 1 is fa
 9 is smallest), streaming in O(1) memory.
 
 `close` ends the archive but does not close `out`.
+
+#### reset
+
+Reuses this writer and its internal buffers to write a new TAR archive to `out`.
+
+#### reset_zstd
+
+Reuses this writer and its internal buffers to write a new Zstandard-compressed TAR
+archive to `out`.
+
+#### to_buffer
+
+Finishes an in-memory archive (created with `in_memory` or `in_memory_zstd`) and
+returns its `ByteBuffer`.
+
+#### to_bytes
+
+Finishes an in-memory archive (created with `in_memory` or `in_memory_zstd`) and
+returns its bytes without copying.
 
 ```js
 // What `ZipWriter` and `TarWriter` have in common, for code that writes either format.
@@ -604,7 +850,7 @@ Writes a Zstandard-compressed TAR archive to `out` at `level` (0 stores, 1 is fa
     // Adds a symlink that points to `target`.
     + fn add_symlink(name: String, target: String, options: Options (Options{})) void !Error
     // Adds everything below the directory `dir`, with names relative to it after `prefix`.
-    + fn add_tree(dir: String, prefix: String (""), options: Options (Options{}), filter: ?fn(String)(bool) (null)) void !Error
+    + fn add_tree(dir: String, prefix: String (""), options: Options (Options{}), filter: ?local fn(String)(bool) (null)) void !Error
     // Writes what is left and ends the archive.
     + fn close() void !Error
 }
@@ -712,6 +958,8 @@ Writes `data` to the open ZIP entry and returns its length.
 
     // Closes the file; a reader made by `from_bytes` has nothing to close.
     + fn close() void
+    // Returns the names of every entry in central directory order.
+    + fn entry_names() Array[String]
     // Extracts every entry into the directory `dir`, which is created when missing.
     + fn extract(dir: String, options: ExtractOptions (ExtractOptions{})) void !Error
     // Returns the entry with this name, or `null`. A trailing `/` is ignored.
@@ -724,14 +972,26 @@ Writes `data` to the open ZIP entry and returns its length.
     + static fn open(path: String) ZipReader !Error
     // Returns the contents of the entry with this name.
     + fn read(name: String, max_size: uint (0)) String !Error
+    // Returns the contents of `entry` directly, avoiding a name lookup and allowing earlier duplicate entries to be read.
+    + fn read_entry(entry: Entry, max_size: uint (0)) String !Error
+    // Reads the contents of `entry` directly into `out` without a name lookup and returns the number of bytes written.
+    + fn read_entry_in(entry: Entry, out: local mut &[u8]) uint !Error
+    // Writes the contents of `entry` to `out` without a name lookup and returns the bytes written.
+    + fn read_entry_into(entry: Entry, out: Writer, max_size: uint (0)) uint !Error
+    // Returns a zero-copy byte slice of an in-memory stored `entry`, or `null` when file-backed or compressed.
+    + fn read_entry_view(entry: Entry) ?&[u8] !Error
     // Reads the contents of the entry with this name directly into `out` and returns the number of bytes written.
     + fn read_in(name: String, out: local mut &[u8]) uint !Error
     // Writes the contents of the entry with this name to `out` and returns the bytes written.
     + fn read_into(name: String, out: Writer, max_size: uint (0)) uint !Error
     // Returns a zero-copy byte slice of an in-memory stored entry, or `null` when the archive is file-backed or the entry is compressed.
     + fn read_view(name: String) ?&[u8] !Error
+    // Reuses this reader and its internal buffers for a new in-memory ZIP archive.
+    + fn reset_bytes(data: &[u8]) void !Error
     // Returns an `io.Reader` over the contents of the entry with this name.
     + fn stream(name: String) ZipEntryReader !Error
+    // Returns an `io.Reader` over the contents of `entry` without a name lookup.
+    + fn stream_entry(entry: Entry) ZipEntryReader !Error
 }
 ```
 
@@ -760,6 +1020,10 @@ Every entry, in the order of the central directory.
 #### close
 
 Closes the file; a reader made by `from_bytes` has nothing to close.
+
+#### entry_names
+
+Returns the names of every entry in central directory order.
 
 #### extract
 
@@ -797,6 +1061,25 @@ Returns the contents of the entry with this name.
 when there is no such entry, `checksum` when the CRC-32 does not match and `format`
 when the data is damaged or exceeds `max_size`. A symlink's contents are its target.
 
+#### read_entry
+
+Returns the contents of `entry` directly, avoiding a name lookup and allowing earlier
+duplicate entries to be read.
+
+#### read_entry_in
+
+Reads the contents of `entry` directly into `out` without a name lookup and returns
+the number of bytes written.
+
+#### read_entry_into
+
+Writes the contents of `entry` to `out` without a name lookup and returns the bytes written.
+
+#### read_entry_view
+
+Returns a zero-copy byte slice of an in-memory stored `entry`, or `null` when
+file-backed or compressed.
+
 #### read_in
 
 Reads the contents of the entry with this name directly into `out` and returns the
@@ -823,12 +1106,20 @@ The local header, size and CRC-32 are verified before returning the view. Throws
 `missing` when not found, `unsupported` when encrypted, `format` when damaged and
 `checksum` when the CRC-32 does not match.
 
+#### reset_bytes
+
+Reuses this reader and its internal buffers for a new in-memory ZIP archive.
+
 #### stream
 
 Returns an `io.Reader` over the contents of the entry with this name.
 
 Several entries can be streamed at the same time. Throws `missing` when there is no such
 entry. A symlink's stream yields its target.
+
+#### stream_entry
+
+Returns an `io.Reader` over the contents of `entry` without a name lookup.
 
 ```js
 // Writes a ZIP archive to any `io.Writer`, entry by entry.
@@ -847,15 +1138,23 @@ entry. A symlink's stream yields its target.
     // Adds a symlink that points to `target`. The target is stored as the entry's contents, as Info-ZIP does.
     + fn add_symlink(name: String, target: String, options: Options (Options{})) void !Error
     // Adds everything below the directory `dir`, with names relative to it after `prefix`.
-    + fn add_tree(dir: String, prefix: String (""), options: Options (Options{}), filter: ?fn(String)(bool) (null)) void !Error
+    + fn add_tree(dir: String, prefix: String (""), options: Options (Options{}), filter: ?local fn(String)(bool) (null)) void !Error
     // Writes the central directory and ends the archive; closes the file that `create` opened.
     + fn close() void !Error
     // Creates the file at `path`, or replaces it, and writes a ZIP archive to it. `close` closes the file.
     + static fn create(path: String) ZipWriter !Error
+    // Writes a ZIP archive into an in-memory buffer; retrieve the archive with `to_bytes` or `to_buffer`.
+    + static fn in_memory(capacity: uint (0)) ZipWriter
     // Writes a ZIP archive to `out`. `close` ends the archive but does not close `out`.
     + static fn new(out: Writer) ZipWriter
     // Opens a streaming entry writer for an unknown-size file.
     + fn open_entry(name: String, options: Options (Options{})) ZipEntryWriter !Error
+    // Reuses this writer and its internal buffers to write a new ZIP archive to `out`.
+    + fn reset(out: Writer) void
+    // Finishes an in-memory archive (created with `in_memory`) and returns its `ByteBuffer`.
+    + fn to_buffer() ByteBuffer !Error
+    // Finishes an in-memory archive (created with `in_memory`) and returns its bytes without copying.
+    + fn to_bytes() String !Error
 }
 ```
 
@@ -936,6 +1235,11 @@ Calling it again does nothing.
 Creates the file at `path`, or replaces it, and writes a ZIP archive to it. `close`
 closes the file.
 
+#### in_memory
+
+Writes a ZIP archive into an in-memory buffer; retrieve the archive with `to_bytes`
+or `to_buffer`.
+
 #### new
 
 Writes a ZIP archive to `out`. `close` ends the archive but does not close `out`.
@@ -947,3 +1251,16 @@ Opens a streaming entry writer for an unknown-size file.
 Writes a ZIP64 data descriptor on `ZipEntryWriter.close`, so any size can be streamed
 without buffering or knowing the length up front. Close the returned writer before
 adding another entry or closing the archive.
+
+#### reset
+
+Reuses this writer and its internal buffers to write a new ZIP archive to `out`.
+
+#### to_buffer
+
+Finishes an in-memory archive (created with `in_memory`) and returns its `ByteBuffer`.
+
+#### to_bytes
+
+Finishes an in-memory archive (created with `in_memory`) and returns its bytes without
+copying.

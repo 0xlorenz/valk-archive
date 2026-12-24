@@ -72,6 +72,7 @@ use valk.compress
     output: Output
     records: Array[Entry] (.{})
     - file: ?fs.FileStream (null)
+    - mem_buf: ?ByteBuffer (null)
     - closed: bool (false)
     active_entry: bool (false)
     // Reusable scratch buffers to avoid per-entry allocations
@@ -86,6 +87,15 @@ use valk.compress
         return ZipWriter { output: Output { out: out } }
     }
 
+    /// Writes a ZIP archive into an in-memory buffer; retrieve the archive with `to_bytes`
+    /// or `to_buffer`.
+    + static fn in_memory(capacity: uint (0)) ZipWriter {
+        let buf = ByteBuffer.new(capacity)
+        let writer = ZipWriter.new(buf)
+        writer.mem_buf = buf
+        return writer
+    }
+
     /// Creates the file at `path`, or replaces it, and writes a ZIP archive to it. `close`
     /// closes the file.
     + static fn create(path: String) ZipWriter !Error {
@@ -93,6 +103,38 @@ use valk.compress
         let writer = ZipWriter.new(file)
         writer.file = file
         return writer
+    }
+
+    /// Reuses this writer and its internal buffers to write a new ZIP archive to `out`.
+    + fn reset(out: io.Writer) {
+        let file = this.file
+        this.file = null
+        if isset(file) : file.close() _
+        this.mem_buf = null
+        this.comment = ""
+        this.records.clear()
+        this.closed = false
+        this.active_entry = false
+        this.output.out = out
+        this.output.buffer.clear()
+        this.output.offset = 0
+    }
+
+    /// Finishes an in-memory archive (created with `in_memory`) and returns its bytes without
+    /// copying.
+    + fn to_bytes() String !Error {
+        let buf = this.mem_buf ?? throw .io("to_bytes requires a ZipWriter created with in_memory")
+        this.close() !>
+        this.mem_buf = null
+        return buf.into_string()
+    }
+
+    /// Finishes an in-memory archive (created with `in_memory`) and returns its `ByteBuffer`.
+    + fn to_buffer() ByteBuffer !Error {
+        let buf = this.mem_buf ?? throw .io("to_buffer requires a ZipWriter created with in_memory")
+        this.close() !>
+        this.mem_buf = null
+        return buf
     }
 
     /// Adds a file with the contents `data`, compressed unless the options say otherwise.
@@ -247,6 +289,9 @@ use valk.compress
                 extra.write(zip64.view())
             }
             write_time_extra(extra, entry.mtime)
+            write_ntfs_time_extra(extra, entry.mtime, entry.mtime_nsec)
+            if entry.extra.length > 0 : extra.write(entry.extra)
+            if extra.length > MAX16 : throw .format("The entry extra fields exceed the ZIP 65,535-byte limit")
             let version: u16 = entry.method == ZIP_METHOD_ZSTD ? 63 : (zip64.length > 0 ? 45 : 20)
             let date, time = to_dos_time(entry.mtime)
             let type: uint = entry.kind == EntryKind.directory ? 0c40000 : (entry.kind == EntryKind.symlink ? 0c120000 : 0c100000)
@@ -323,13 +368,17 @@ use valk.compress
         if kind == EntryKind.directory : path = path + "/"
         if path.length > MAX16 : throw .format("The entry name exceeds the ZIP 65,535-byte limit")
         if options.comment.length > MAX16 : throw .format("The entry comment exceeds the ZIP 65,535-byte limit")
+        if options.extra.length > MAX16 : throw .format("The entry extra fields exceed the ZIP 65,535-byte limit")
         let utf8 = !is_ascii(path) || !is_ascii(options.comment)
+        let nsec = options.mtime_nsec < 1000000000 ? options.mtime_nsec : 0
         return Entry {
             name: path
             kind: kind
             mode: mode_of(options, kind)
             mtime: options.mtime ?? now_seconds()
+            mtime_nsec: nsec
             comment: options.comment
+            extra: options.extra
             flags: utf8 ? 0x800 : 0
             header_offset: this.output.offset
         }
@@ -350,6 +399,9 @@ use valk.compress
             extra.write_u64_le(known ? entry.compressed_size : 0)
         }
         write_time_extra(extra, entry.mtime)
+        write_ntfs_time_extra(extra, entry.mtime, entry.mtime_nsec)
+        if entry.extra.length > 0 : extra.write(entry.extra)
+        if extra.length > MAX16 : throw .format("The entry extra fields exceed the ZIP 65,535-byte limit")
         let date, time = to_dos_time(entry.mtime)
         let version: u16 = entry.method == ZIP_METHOD_ZSTD ? 63 : (big ? 45 : 20)
         buf.write_u32_le(SIG_LOCAL)
@@ -380,4 +432,21 @@ fn write_time_extra(extra: ByteBuffer, mtime: int) {
     extra.write_u16_le(5)
     extra.write_byte(1)
     extra.write_u32_le(mtime.to(i32).to(u32))
+}
+
+// NTFS timestamp extra field (0x000a) for sub-second precision or dates outside signed 32-bit Unix time
+fn write_ntfs_time_extra(extra: ByteBuffer, mtime: int, nsec: u32) {
+    if nsec == 0 && mtime >= -2147483648 && mtime <= 2147483647 : return
+    if mtime < -11644473600 : return
+    let sec = (mtime + 11644473600).to(uint)
+    if sec > uint.$max / 10000000 : return
+    let ft = sec * 10000000 + (nsec / 100).to(uint)
+    extra.write_u16_le(0x000a)
+    extra.write_u16_le(32)
+    extra.write_u32_le(0)
+    extra.write_u16_le(0x0001)
+    extra.write_u16_le(24)
+    extra.write_u64_le(ft)
+    extra.write_u64_le(0)
+    extra.write_u64_le(0)
 }

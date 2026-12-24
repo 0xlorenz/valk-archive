@@ -1,0 +1,486 @@
+use archive
+use valk.io
+use valk.fs
+use valk.compress
+use valk.core
+
+test "Format detection and top-level in-memory list/extract/create" {
+    let root = temp_dir("features-detect")
+    defer { fs.delete_all(root) _ }
+
+    let src = root + "/src"
+    fs.create_dir_all(src + "/sub") !!
+    fs.write(src + "/a.txt", "alpha") !!
+    fs.write(src + "/sub/b.txt", "beta") !!
+
+    // Extension detection (case-insensitive)
+    assert(archive.format_from_path("a.zip") == archive.Format.zip)
+    assert(archive.format_from_path("A.ZIP") == archive.Format.zip)
+    assert(archive.format_from_path("a.tar") == archive.Format.tar)
+    assert(archive.format_from_path("a.tar.gz") == archive.Format.tar_gz)
+    assert(archive.format_from_path("a.TAR.GZ") == archive.Format.tar_gz)
+    assert(archive.format_from_path("a.tgz") == archive.Format.tar_gz)
+    assert(archive.format_from_path("a.tar.zst") == archive.Format.tar_zst)
+    assert(archive.format_from_path("a.tzst") == archive.Format.tar_zst)
+    assert(!isset(archive.format_from_path("a.rar")))
+    assert(!isset(archive.format_from_path("a")))
+
+    // archive.create with prefix
+    let pref_zip = root + "/pref.zip"
+    archive.create(pref_zip, src, archive.Options{}, null, "release-1.0/") !!
+    let pref_entries = archive.list(pref_zip) !!
+    let found_pref = false
+    each pref_entries as e {
+        if e.name == "release-1.0/sub/b.txt" : found_pref = true
+    }
+    assert(found_pref)
+
+    // Content detection on bytes & files for all formats + SFX ZIP
+    let zip_bytes = fs.read(pref_zip) !!
+    let sfx_bytes = "#!/bin/sh\n" + "#".repeat(1024) + "\n" + zip_bytes
+    let empty_zip = archive.ZipWriter.in_memory().to_bytes() !!
+
+    let tw_tar = archive.TarWriter.in_memory(false)
+    tw_tar.add("x.txt", "hello") !!
+    let tar_bytes = tw_tar.to_bytes() !!
+
+    let tw_gz = archive.TarWriter.in_memory(true)
+    tw_gz.add("x.txt", "hello") !!
+    let gz_bytes = tw_gz.to_bytes() !!
+
+    let tw_zst = archive.TarWriter.in_memory_zstd(3)
+    tw_zst.add("x.txt", "hello") !!
+    let zst_bytes = tw_zst.to_bytes() !!
+
+    assert(archive.detect(zip_bytes) == archive.Format.zip)
+    assert(archive.detect(sfx_bytes) == archive.Format.zip)
+    assert(archive.detect(empty_zip) == archive.Format.zip)
+    assert(archive.detect(tar_bytes) == archive.Format.tar)
+    assert(archive.detect(gz_bytes) == archive.Format.tar_gz)
+    assert(archive.detect(zst_bytes) == archive.Format.tar_zst)
+    assert(!isset(archive.detect("BZh91AY&SY" + "x".repeat(600))))
+    assert(!isset(archive.detect("\xfd7zXZ\x00" + "x".repeat(600))))
+    assert(!isset(archive.detect("not an archive at all")))
+    assert(!isset(archive.detect("")))
+
+    fs.write(root + "/f.sfx", sfx_bytes) !!
+    fs.write(root + "/f.t", tar_bytes) !!
+    fs.write(root + "/f.g", gz_bytes) !!
+    fs.write(root + "/f.z", zst_bytes) !!
+    fs.write(root + "/f.junk", "plain text") !!
+    assert(archive.detect_file(root + "/f.sfx") !! == archive.Format.zip)
+    assert(archive.detect_file(root + "/f.t") !! == archive.Format.tar)
+    assert(archive.detect_file(root + "/f.g") !! == archive.Format.tar_gz)
+    assert(archive.detect_file(root + "/f.z") !! == archive.Format.tar_zst)
+    assert(!isset(archive.detect_file(root + "/f.junk") !!))
+
+    // list_bytes & extract_bytes across ZIP, SFX ZIP, TAR, tar.gz, tar.zst
+    assert((archive.list_bytes(sfx_bytes) !!).length == pref_entries.length)
+    assert((archive.list_bytes(tar_bytes) !!).length == 1)
+    assert((archive.list_bytes(gz_bytes) !!).length == 1)
+    assert((archive.list_bytes(zst_bytes) !!).length == 1)
+
+    archive.extract_bytes(sfx_bytes, root + "/ex-sfx", archive.ExtractOptions { strip_components: 1 }) !!
+    assert((fs.read(root + "/ex-sfx/sub/b.txt") !!) == "beta")
+    archive.extract_bytes(gz_bytes, root + "/ex-gz") !!
+    assert((fs.read(root + "/ex-gz/x.txt") !!) == "hello")
+    archive.extract_bytes(zst_bytes, root + "/ex-zst") !!
+    assert((fs.read(root + "/ex-zst/x.txt") !!) == "hello")
+}
+
+test "In-memory writers and reset() buffer reuse" {
+    // ZipWriter.in_memory -> to_bytes / to_buffer
+    let zw1 = archive.ZipWriter.in_memory(256)
+    zw1.comment = "zip1"
+    zw1.add("a.txt", "one") !!
+    let b1 = zw1.to_bytes() !!
+
+    let zw2 = archive.ZipWriter.in_memory()
+    zw2.add("b.txt", "two") !!
+    let buf2 = zw2.to_buffer() !!
+
+    // Calling to_bytes on a non-in_memory writer throws .io
+    let plain_zw = archive.ZipWriter.new(ByteBuffer.new())
+    let err_zb = false
+    plain_zw.to_bytes() ! err_zb = E is .io
+    assert(err_zb)
+
+    // ZipWriter.reset() reuses writer across multiple archives
+    let out1 = ByteBuffer.new()
+    let reusable_zw = archive.ZipWriter.new(out1)
+    reusable_zw.comment = "first"
+    reusable_zw.add("one.txt", "111") !!
+    reusable_zw.close() !!
+
+    let out2 = ByteBuffer.new()
+    reusable_zw.reset(out2)
+    reusable_zw.add("two.txt", "222") !!
+    reusable_zw.close() !!
+
+    // ZipReader.reset_bytes() reuses reader across multiple archives
+    let zr = archive.ZipReader.from_bytes(b1) !!
+    assert(zr.comment == "zip1" && zr.read("a.txt") !! == "one")
+    zr.reset_bytes(buf2.into_string()) !!
+    assert(zr.comment == "" && zr.entries.length == 1 && zr.read("b.txt") !! == "two")
+    zr.reset_bytes(out1.into_string()) !!
+    assert(zr.comment == "first" && zr.read("one.txt") !! == "111")
+    zr.reset_bytes(out2.into_string()) !!
+    assert(zr.comment == "" && zr.entries.length == 1 && zr.read("two.txt") !! == "222")
+
+    // TarWriter.in_memory / in_memory_zstd + reset / reset_zstd
+    let tw = archive.TarWriter.in_memory(true)
+    tw.add("g.txt", "gzipped") !!
+    let t_gz = tw.to_bytes() !!
+
+    let tw_z = archive.TarWriter.in_memory_zstd(3)
+    tw_z.add("z.txt", "zstded") !!
+    let t_zst_buf = tw_z.to_buffer() !!
+
+    let plain_tw = archive.TarWriter.new(ByteBuffer.new())
+    let err_tb = false
+    plain_tw.to_bytes() ! err_tb = E is .io
+    assert(err_tb)
+
+    let tout1 = ByteBuffer.new()
+    let rtw = archive.TarWriter.new(tout1, false)
+    rtw.add("p.txt", "plain") !!
+    rtw.close() !!
+    let tout2 = ByteBuffer.new()
+    rtw.reset(tout2, true)
+    rtw.add("g2.txt", "gzip2") !!
+    rtw.close() !!
+    let tout3 = ByteBuffer.new()
+    rtw.reset_zstd(tout3, 3)
+    rtw.add("z2.txt", "zstd2") !!
+    rtw.close() !!
+
+    // TarReader.reset_bytes across plain, gzip, zstd, preserving limits
+    let tr = archive.TarReader.from_bytes(tout1.into_string())
+    tr.max_decompressed_size = 1048576
+    assert((tr.next() !! ?? panic("m")).name == "p.txt" && tr.read() !! == "plain")
+    assert(!isset(tr.next() !!))
+
+    tr.reset_bytes(t_gz)
+    assert(tr.max_decompressed_size == 1048576)
+    assert((tr.next() !! ?? panic("m")).name == "g.txt" && tr.read() !! == "gzipped")
+
+    tr.reset_bytes(t_zst_buf.into_string())
+    assert((tr.next() !! ?? panic("m")).name == "z.txt" && tr.read() !! == "zstded")
+
+    tr.reset_bytes(tout2.into_string())
+    assert((tr.next() !! ?? panic("m")).name == "g2.txt" && tr.read() !! == "gzip2")
+
+    tr.reset_bytes(tout3.into_string())
+    assert((tr.next() !! ?? panic("m")).name == "z2.txt" && tr.read() !! == "zstd2")
+}
+
+test "ZIP entry_names, direct-entry APIs, duplicates, crc/method, extra fields, NTFS/Unix/Unicode-comment" {
+    let root = temp_dir("features-zip-extra")
+    defer { fs.delete_all(root) _ }
+
+    // Build custom extra fields: 0xbeef custom payload + 0x7875 Info-ZIP Unix uid=1001, gid=2002
+    // + 0x6375 Info-ZIP Unicode Comment
+    let custom_extra = ByteBuffer.new()
+    custom_extra.write_u16_le(0xbeef)
+    custom_extra.write_u16_le(4)
+    custom_extra.write("VALK")
+    // 0x7875: version(1)=1, uid_len(1)=4, uid(4)=1001, gid_len(1)=4, gid(4)=2002
+    custom_extra.write_u16_le(0x7875)
+    custom_extra.write_u16_le(11)
+    custom_extra.write_byte(1)
+    custom_extra.write_byte(4)
+    custom_extra.write_u32_le(1001)
+    custom_extra.write_byte(4)
+    custom_extra.write_u32_le(2002)
+    // 0x6375: version(1)=1, crc32("ascii-note"), utf8 comment "café note"
+    let raw_note = "ascii-note"
+    let utf8_note = "café note"
+    custom_extra.write_u16_le(0x6375)
+    custom_extra.write_u16_le((5 + utf8_note.length).to(u16))
+    custom_extra.write_byte(1)
+    custom_extra.write_u32_le(compress.crc32(raw_note))
+    custom_extra.write(utf8_note)
+
+    let zw = archive.ZipWriter.in_memory()
+    // Duplicate entry names: first stored, second deflated
+    zw.add("dup.txt", "first-version", archive.Options { compress: false }) !!
+    zw.add("dup.txt", "second-version-".repeat(20)) !!
+    // Sub-second + post-2038 timestamp (2050-01-01T00:00:00.123456700Z) + custom extra fields
+    zw.add("meta.txt", "metadata".repeat(30), archive.Options {
+        compression: archive.Compression.zstd
+        level: 3
+        mtime: 2524608000
+        mtime_nsec: 123456700
+        comment: raw_note
+        extra: custom_extra.into_string()
+    }) !!
+    let raw = zw.to_bytes() !!
+
+    let zr = archive.ZipReader.from_bytes(raw) !!
+    let names = zr.entry_names()
+    assert(names.length == 3 && names[0] == "dup.txt" && names[1] == "dup.txt" && names[2] == "meta.txt")
+
+    // Default find/read returns the last duplicate; direct-entry APIs read both independently
+    assert(zr.read("dup.txt") !! == "second-version-".repeat(20))
+    let e0 = zr.entries[0]
+    let e1 = zr.entries[1]
+    let e2 = zr.entries[2]
+    assert(e0.method == 0 && e0.crc == compress.crc32("first-version"))
+    assert(e1.method == 8 && e1.crc == compress.crc32("second-version-".repeat(20)))
+    assert(e2.method == 93 && e2.crc == compress.crc32("metadata".repeat(30)))
+
+    assert(zr.read_entry(e0) !! == "first-version")
+    assert(zr.read_entry(e1) !! == "second-version-".repeat(20))
+    let v0 = zr.read_entry_view(e0) !! ?? panic("expected view")
+    assert(v0.to_string() == "first-version")
+    assert(!isset(zr.read_entry_view(e1) !!))
+    let rbuf = [u8]{ 0 x 32 }
+    assert(zr.read_entry_in(e0, rbuf) !! == 13)
+    assert(rbuf.view(0, 13).to_string() == "first-version")
+    let out_bb = ByteBuffer.new()
+    assert(zr.read_entry_into(e0, out_bb) !! == 13 && out_bb.into_string() == "first-version")
+    assert(io.read_all(zr.stream_entry(e0) !!) !! == "first-version")
+
+    // Verify NTFS 0x000a post-2038 + sub-second timestamp, 0x7875 uid/gid, 0x6375 comment, 0xbeef custom extra
+    assert(e2.mtime == 2524608000)
+    assert(e2.mtime_nsec == 123456700)
+    assert(e2.uid == 1001 && e2.gid == 2002)
+    assert(e2.comment == utf8_note)
+    let beef = e2.extra_field(0xbeef) ?? panic("missing 0xbeef")
+    assert(beef.to_string() == "VALK")
+    assert(!isset(e2.extra_field(0x1234)))
+
+    // Extract with preserve_mtime restores sub-second timestamp
+    let ex_dir = root + "/out"
+    let zw_ts = archive.ZipWriter.in_memory()
+    zw_ts.add("ts.txt", "ok", archive.Options { mtime: 1700000000, mtime_nsec: 250000000 }) !!
+    archive.extract_bytes(zw_ts.to_bytes() !!, ex_dir, archive.ExtractOptions { preserve_mtime: true }) !!
+    let disk_ns = fs.modified_time(ex_dir + "/ts.txt") !!
+    assert(disk_ns / 1000000000 == 1700000000)
+    #if OS != "win"
+    // Most Linux filesystems preserve at least millisecond granularity
+    assert(disk_ns % 1000000000 == 250000000 || disk_ns % 1000000000 == 0)
+    #end
+
+    // Python zipfile interop on ZIP with NTFS timestamp & custom extra field
+    #if OS != "win"
+    let has_py, _ = core.exec("command -v python3")
+    if has_py == 0 {
+        let p = root + "/ntfs.zip"
+        let zw_py = archive.ZipWriter.create(p) !!
+        zw_py.add("hello.txt", "world", archive.Options { mtime: 2524608000, mtime_nsec: 500000000 }) !!
+        zw_py.close() !!
+        let rc, py_out = core.exec("python3 -c \"import zipfile; z=zipfile.ZipFile('" + p + "'); assert z.testzip() is None and z.read('hello.txt')==b'world'\"")
+        if rc != 0 : println("python ntfs zip check failed: " + py_out)
+        assert(rc == 0)
+    }
+    #end
+}
+
+test "TAR FIFO, uid/gid/uname/gname, nanosecond mtime, custom PAX attributes, and interop" {
+    let root = temp_dir("features-tar-pax")
+    defer { fs.delete_all(root) _ }
+
+    let custom_pax = Map[String]{}
+    custom_pax.set("comment", "line1\nline2")
+    custom_pax.set("SCHILY.xattr.user.tag", "valk-archive")
+
+    let long_user = "üser-" + "a".repeat(35)
+    let long_group = "gröup-" + "b".repeat(35)
+
+    let tw = archive.TarWriter.in_memory(false)
+    tw.add("ustar.txt", "small", archive.Options {
+        mtime: 1700000000
+        mode: 0c640
+        uid: 1000
+        gid: 2000
+        uname: "alice"
+        gname: "devs"
+    }) !!
+    tw.add("pax.txt", "rich", archive.Options {
+        mtime: 1700000000
+        mtime_nsec: 123456789
+        uid: 0c7777777 + 50
+        gid: 99999999
+        uname: long_user
+        gname: long_group
+        pax: custom_pax
+    }) !!
+    tw.add("leadzero.txt", "lz", archive.Options { mtime: 1700000000, mtime_nsec: 5000000 }) !!
+    tw.add("negfrac.txt", "nf", archive.Options { mtime: -1000, mtime_nsec: 250000000 }) !!
+    tw.add("negsub.txt", "ns", archive.Options { mtime: -1, mtime_nsec: 500000000 }) !!
+    tw.add_fifo("my.pipe", archive.Options { mode: 0c660, mtime: 1700000000 }) !!
+    let raw = tw.to_bytes() !!
+
+    let tr = archive.TarReader.from_bytes(raw)
+    let e1 = tr.next() !! ?? panic("e1")
+    assert(e1.name == "ustar.txt" && e1.uid == 1000 && e1.gid == 2000 && e1.uname == "alice" && e1.gname == "devs")
+    assert(e1.mtime == 1700000000 && e1.mtime_nsec == 0 && !isset(e1.pax))
+    assert(!isset(e1.pax_attr("comment")))
+    assert(tr.read() !! == "small")
+
+    let e2 = tr.next() !! ?? panic("e2")
+    assert(e2.name == "pax.txt" && e2.mtime == 1700000000 && e2.mtime_nsec == 123456789)
+    assert(e2.uid == 0c7777777 + 50 && e2.gid == 99999999)
+    assert(e2.uname == long_user && e2.gname == long_group)
+    assert(isset(e2.pax))
+    assert(e2.pax_attr("comment") == "line1\nline2")
+    assert(e2.pax_attr("SCHILY.xattr.user.tag") == "valk-archive")
+    assert(tr.read() !! == "rich")
+
+    let e3 = tr.next() !! ?? panic("e3")
+    assert(e3.mtime == 1700000000 && e3.mtime_nsec == 5000000)
+
+    let e4 = tr.next() !! ?? panic("e4")
+    assert(e4.mtime == -1000 && e4.mtime_nsec == 250000000)
+
+    let e5 = tr.next() !! ?? panic("e5")
+    assert(e5.mtime == -1 && e5.mtime_nsec == 500000000)
+
+    let e6 = tr.next() !! ?? panic("e6")
+    assert(e6.name == "my.pipe" && e6.kind == archive.EntryKind.fifo && e6.is_fifo() && e6.mode == 0c660 && e6.size == 0)
+    assert(!isset(tr.next() !!))
+
+    // Extracting skips FIFOs cleanly without failing, and preserves sub-second mtime
+    let ex_dir = root + "/out"
+    archive.extract_bytes(raw, ex_dir, archive.ExtractOptions { preserve_mtime: true }) !!
+    assert((fs.read(ex_dir + "/pax.txt") !!) == "rich")
+    assert(!fs.exists(ex_dir + "/my.pipe"))
+    let disk_ns = fs.modified_time(ex_dir + "/pax.txt") !!
+    assert(disk_ns / 1000000000 == 1700000000)
+
+    // Interop check with Python tarfile
+    #if OS != "win"
+    let has_py, _ = core.exec("command -v python3")
+    if has_py == 0 {
+        let p = root + "/pax.tar"
+        fs.write(p, raw) !!
+        let rc, py_out = core.exec("python3 -c \"import tarfile; t=tarfile.open('" + p + "'); ms={m.name:m for m in t.getmembers()}; assert ms['ustar.txt'].uid==1000 and ms['ustar.txt'].uname=='alice'; assert ms['pax.txt'].gid==99999999 and ms['pax.txt'].pax_headers['SCHILY.xattr.user.tag']=='valk-archive'; assert ms['my.pipe'].isfifo()\"")
+        if rc != 0 : println("python tar pax check failed: " + py_out)
+        assert(rc == 0)
+    }
+    #end
+}
+
+test "Glob matching, include/exclude filters, and preserve_permissions" {
+    // Direct glob_match tests
+    assert(archive.glob_match("*.txt", "a.txt"))
+    assert(!archive.glob_match("*.txt", "dir/a.txt"))
+    assert(archive.glob_match("**/*.txt", "a.txt"))
+    assert(archive.glob_match("**/*.txt", "dir/a.txt"))
+    assert(archive.glob_match("**/*.txt", "a/b/c/d.txt"))
+    assert(!archive.glob_match("**/*.txt", "a/b/c/d.md"))
+    assert(archive.glob_match("docs/**", "docs/a/b.md"))
+    assert(archive.glob_match("docs/**", "docs"))
+    assert(archive.glob_match("src/**/test/*.valk", "src/test/a.valk"))
+    assert(archive.glob_match("src/**/test/*.valk", "src/x/test/y/test/a.valk"))
+    assert(archive.glob_match("na?ve.txt", "naïve.txt"))
+    assert(archive.glob_match("file[0-9].txt", "file7.txt"))
+    assert(!archive.glob_match("file[0-9].txt", "filea.txt"))
+    assert(archive.glob_match("file[!0-9].txt", "filea.txt"))
+    assert(!archive.glob_match("file[!0-9].txt", "file5.txt"))
+    assert(archive.glob_match("file[^a-z].txt", "file5.txt"))
+    assert(archive.glob_match("[unclosed", "[unclosed"))
+    assert(archive.glob_match("", ""))
+    assert(!archive.glob_match("", "a"))
+
+    let root = temp_dir("features-globs")
+    defer { fs.delete_all(root) _ }
+
+    let zw = archive.ZipWriter.in_memory()
+    zw.add_dir("secret", archive.Options { mode: 0c700 }) !!
+    zw.add("src/main.valk", "main", archive.Options { mode: 0c755 }) !!
+    zw.add("src/test/a.valk", "test", archive.Options { mode: 0c600 }) !!
+    zw.add("docs/readme.md", "doc") !!
+    zw.add("build/out.o", "obj") !!
+    let zdata = zw.to_bytes() !!
+
+    let tw = archive.TarWriter.in_memory(true)
+    tw.add_dir("secret", archive.Options { mode: 0c700 }) !!
+    tw.add("src/main.valk", "main", archive.Options { mode: 0c755 }) !!
+    tw.add("src/test/a.valk", "test", archive.Options { mode: 0c600 }) !!
+    tw.add("docs/readme.md", "doc") !!
+    tw.add("build/out.o", "obj") !!
+    let tdata = tw.to_bytes() !!
+
+    let opts = archive.ExtractOptions {
+        include: Array[String]{ "**/*.valk", "docs/**" }
+        exclude: Array[String]{ "**/test/**" }
+    }
+    archive.extract_bytes(zdata, root + "/z-filt", opts) !!
+    assert((fs.read(root + "/z-filt/src/main.valk") !!) == "main")
+    assert((fs.read(root + "/z-filt/docs/readme.md") !!) == "doc")
+    assert(!fs.exists(root + "/z-filt/src/test/a.valk"))
+    assert(!fs.exists(root + "/z-filt/build/out.o"))
+
+    archive.extract_bytes(tdata, root + "/t-filt", opts) !!
+    assert((fs.read(root + "/t-filt/src/main.valk") !!) == "main")
+    assert((fs.read(root + "/t-filt/docs/readme.md") !!) == "doc")
+    assert(!fs.exists(root + "/t-filt/src/test/a.valk"))
+    assert(!fs.exists(root + "/t-filt/build/out.o"))
+
+    // preserve_permissions: true vs false
+    #if OS != "win"
+    archive.extract_bytes(zdata, root + "/perm-on", archive.ExtractOptions { preserve_permissions: true }) !!
+    assert((fs.stat(root + "/perm-on/src/main.valk") !!).permissions == 0c755)
+    assert((fs.stat(root + "/perm-on/src/test/a.valk") !!).permissions == 0c600)
+    assert((fs.stat(root + "/perm-on/secret") !!).permissions == 0c700)
+
+    archive.extract_bytes(zdata, root + "/perm-off", archive.ExtractOptions { preserve_permissions: false }) !!
+    assert(((fs.stat(root + "/perm-off/src/main.valk") !!).permissions & 0c111) == 0)
+    #end
+}
+
+test "Compression bomb protection: max_ratio and TAR max_decompressed_size" {
+    let root = temp_dir("features-bombs")
+    defer { fs.delete_all(root) _ }
+
+    let zeros = "0".repeat(300000)
+
+    // ZIP bomb rejected before creating destination files
+    let zw = archive.ZipWriter.in_memory()
+    zw.add("good.txt", "hello") !!
+    zw.add("bomb.bin", zeros) !!
+    let zbomb = zw.to_bytes() !!
+
+    let z_failed = false
+    archive.extract_bytes(zbomb, root + "/z-bomb", archive.ExtractOptions { max_ratio: 50 }) ! z_failed = E is .format
+    assert(z_failed)
+    assert(!fs.exists(root + "/z-bomb/good.txt"))
+    // Allowed when max_ratio is 0 (unlimited)
+    archive.extract_bytes(zbomb, root + "/z-ok", archive.ExtractOptions { max_ratio: 0 }) !!
+    assert((fs.read(root + "/z-ok/good.txt") !!) == "hello")
+
+    // .tar.gz bomb: stopped by max_decompressed_size AND by ExtractOptions.max_ratio
+    let tw_gz = archive.TarWriter.in_memory(true)
+    tw_gz.add("bomb.bin", zeros) !!
+    let gz_bomb = tw_gz.to_bytes() !!
+
+    let tr_gz = archive.TarReader.from_bytes(gz_bomb)
+    tr_gz.max_decompressed_size = 16384
+    let gz_lim_failed = false
+    tr_gz.next() ! gz_lim_failed = E is .format
+    if !gz_lim_failed {
+        tr_gz.read() ! gz_lim_failed = E is .format
+    }
+    assert(gz_lim_failed)
+
+    let gz_ratio_failed = false
+    archive.extract_bytes(gz_bomb, root + "/gz-bomb", archive.ExtractOptions { max_ratio: 20 }) ! gz_ratio_failed = E is .format
+    assert(gz_ratio_failed)
+
+    // .tar.zst bomb: stopped by ExtractOptions.max_ratio
+    let tw_zst = archive.TarWriter.in_memory_zstd(3)
+    tw_zst.add("bomb.bin", zeros) !!
+    let zst_bomb = tw_zst.to_bytes() !!
+
+    let zst_ratio_failed = false
+    archive.extract_bytes(zst_bomb, root + "/zst-bomb", archive.ExtractOptions { max_ratio: 20 }) ! zst_ratio_failed = E is .format
+    assert(zst_ratio_failed)
+
+    // Normal small .tar.gz passes even with a tight max_ratio (zero-block padding stays under 64 KiB)
+    let tw_small = archive.TarWriter.in_memory(true)
+    tw_small.add("small.txt", "hello world") !!
+    archive.extract_bytes(tw_small.to_bytes() !!, root + "/small-ok", archive.ExtractOptions { max_ratio: 10 }) !!
+    assert((fs.read(root + "/small-ok/small.txt") !!) == "hello world")
+}

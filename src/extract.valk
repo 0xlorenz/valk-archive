@@ -1,6 +1,32 @@
 use valk.io
 use valk.fs
 
+fn entry_matches_options(entry: Entry, options: ExtractOptions) bool {
+    let inc = options.include
+    let exc = options.exclude
+    if (isset(inc) && inc.length > 0) || (isset(exc) && exc.length > 0) {
+        let name = clean_name(entry.name)
+        if isset(inc) && inc.length > 0 {
+            let matched = false
+            each inc as pat {
+                if glob_match(pat, name) {
+                    matched = true
+                    break
+                }
+            }
+            if !matched : return false
+        }
+        if isset(exc) && exc.length > 0 {
+            each exc as pat {
+                if glob_match(pat, name) : return false
+            }
+        }
+    }
+    let filter = options.filter
+    if isset(filter) && !filter(entry) : return false
+    return true
+}
+
 fn check_entry(entry: Entry, options: ExtractOptions (ExtractOptions{})) !Error {
     check_name(entry.name) !>
     let clean = strip_path(clean_name(entry.name), options.strip_components)
@@ -107,8 +133,9 @@ class Extractor {
     // Paths traversed by earlier symlinks whose targets contain `..`
     symlink_watches: HashSet[String] (.{})
     dotdot_symlinks: Array[(String, String)] (.{})
-    // Directories whose mtime should be restored at the end
-    dir_mtimes: Array[(String, int)] (.{})
+    // Directories whose mode / mtime should be restored at the end
+    dir_modes: Array[(String, u32)] (.{})
+    dir_mtimes: Array[(String, int, u32)] (.{})
     entries_seen: uint (0)
     total_written: uint (0)
 
@@ -117,14 +144,13 @@ class Extractor {
         return Extractor { root: fs.resolve(dir), options: options }
     }
 
-    // Applies entry-count limit, filter, safety check and strip_components; returns null to skip
+    // Applies entry-count limit, include/exclude/filter, safety check and strip_components; returns null to skip
     fn accept(entry: Entry) ?String !Error {
         this.entries_seen++
         if this.options.max_entries > 0 && this.entries_seen > this.options.max_entries {
             throw .format("The archive exceeds the limit of " + this.options.max_entries + " entries")
         }
-        let filter = this.options.filter
-        if isset(filter) && !filter(entry) : return null
+        if !entry_matches_options(entry, this.options) : return null
         check_entry(entry, this.options) !>
         let clean = strip_path(clean_name(entry.name), this.options.strip_components)
         if this.options.strip_components > 0 && clean.length == 0 : return null
@@ -171,31 +197,47 @@ class Extractor {
         if clean.length == 0 : throw .io("The entry '" + entry.name + "' has no name")
         let path = this.prepare(entry, clean) !>
         if !isset(path) : return (null, "")
-        let file = fs.stream(path, fs.OpenOptions { read: false, write: fs.WriteMode.truncate, create: true, permissions: file_mode(entry.mode) }) ! throw .io("Cannot create '" + path + "'")
+        let perm = this.options.preserve_permissions ? file_mode(entry.mode) : 0c644
+        let file = fs.stream(path, fs.OpenOptions { read: false, write: fs.WriteMode.truncate, create: true, permissions: perm }) ! throw .io("Cannot create '" + path + "'")
         #if OS != "win"
-        fs.chmod(path, file_mode(entry.mode)) ! {
-            file.close() _
-            throw .io("Cannot set the mode of '" + path + "'")
+        if this.options.preserve_permissions {
+            fs.chmod(path, perm) ! {
+                file.close() _
+                throw .io("Cannot set the mode of '" + path + "'")
+            }
         }
         #end
         return (file, path)
     }
 
-    fn apply_mtime(path: String, mtime: int) {
+    fn apply_mtime(path: String, mtime: int, nsec: u32 (0)) {
         if !this.options.preserve_mtime || mtime <= 0 : return
         let sec = mtime.to(uint)
         if sec > uint.$max / 1000000000 : return
-        fs.set_modified_time(path, sec * 1000000000) _
+        let base = sec * 1000000000
+        let ns: uint = nsec < 1000000000 ? nsec.to(uint) : 0
+        if ns > uint.$max - base : ns = 0
+        fs.set_modified_time(path, base + ns) _
     }
 
-    // Restores directory modification times in reverse order so child writes don't clobber them
+    // Restores directory modes and modification times in reverse order so child writes don't clobber them
     fn finish() {
+        #if OS != "win"
+        if this.options.preserve_permissions {
+            let j = this.dir_modes.length
+            while j > 0 {
+                j--
+                let item = this.dir_modes[j]
+                fs.chmod(item[0], item[1]) _
+            }
+        }
+        #end
         if !this.options.preserve_mtime : return
         let i = this.dir_mtimes.length
         while i > 0 {
             i--
             let item = this.dir_mtimes[i]
-            this.apply_mtime(item[0], item[1])
+            this.apply_mtime(item[0], item[1], item[2])
         }
     }
 
@@ -204,8 +246,12 @@ class Extractor {
         if entry.kind == EntryKind.directory {
             if clean.length > 0 {
                 this.make_dirs(clean, true) !>
+                let dir_path = fs.add(this.root, clean)
+                if this.options.preserve_permissions && entry.mode != 0 {
+                    this.dir_modes.append((dir_path, dir_mode(entry.mode)))
+                }
                 if this.options.preserve_mtime && entry.mtime > 0 {
-                    this.dir_mtimes.append((fs.add(this.root, clean), entry.mtime))
+                    this.dir_mtimes.append((dir_path, entry.mtime, entry.mtime_nsec))
                 }
             }
             return
@@ -257,7 +303,7 @@ class Extractor {
             if !isset(path) : return
             fs.copy(source, path) ! throw .io("Cannot create '" + path + "'")
             this.total_written += src_size
-            this.apply_mtime(path, entry.mtime)
+            this.apply_mtime(path, entry.mtime, entry.mtime_nsec)
         }
     }
 
@@ -308,4 +354,9 @@ class Extractor {
 // Owner read and write, no group or other write, no setuid, setgid or sticky bits
 fn file_mode(mode: u32) u32 {
     return (mode & 0c755) | 0c600
+}
+
+// Owner read/write/exec, no group or other write, no setuid, setgid or sticky bits
+fn dir_mode(mode: u32) u32 {
+    return (mode & 0c755) | 0c700
 }
