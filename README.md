@@ -16,7 +16,7 @@ vman install github.com/0xlorenz/valk-archive
 
 Whole directories and automatic format detection take one line:
 
-```rust
+```v
 use archive
 
 archive.extract("release.tar.gz", "out") ! panic(E.message)
@@ -26,7 +26,7 @@ let entries = archive.list("release.tar.zst") ! panic(E.message)
 
 Read and write ZIP or TAR archives entry by entry (or stream directly over any `io.Reader` / `io.Writer`):
 
-```rust
+```v
 // Write a ZIP with deflate, stored, Zstandard, or unknown-size streaming entries
 let zip = archive.ZipWriter.create("site.zip") ! panic(E.message)
 zip.add("index.html", html) ! panic(E.message)
