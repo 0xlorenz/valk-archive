@@ -1,18 +1,20 @@
 # valk-archive
 
-ZIP and TAR for [Valk](https://valk-lang.dev): list, read, stream and extract archives, and write
-them entry by entry or from a directory. Written in Valk on top of the standard library's
-`valk.compress`, with no os-package dependencies.
+Safe, streaming ZIP and TAR archives in pure Valk — read, create, and extract `.zip`, `.tar`, `.tar.gz`, and `.tar.zst` with built-in path-traversal protection.
 
-Requires Valk 0.12.0 or newer.
+**[Example](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md)**
 
 ## Install
 
-```
+Requires Valk 0.12.0 or newer.
+
+```sh
 vman install github.com/0xlorenz/valk-archive
 ```
 
-## Whole directories
+## Quick start
+
+Whole directories and automatic format detection take one line:
 
 ```rust
 use archive
@@ -22,74 +24,20 @@ archive.create("backup.zip", "photos") ! panic(E.message)
 let entries = archive.list("release.tar.zst") ! panic(E.message)
 ```
 
-`extract` and `list` (plus in-memory `extract_bytes` and `list_bytes`) recognize ZIP (including
-self-extracting / prefixed archives), TAR, gzip-compressed TAR and Zstandard-compressed TAR by
-their contents; `detect(data)`, `detect_file(path)` and `format_from_path(path)` expose format
-detection directly as `archive.Format`. `create` picks the format from the extension (`.zip`,
-`.tar`, `.tar.gz`, `.tgz`, `.tar.zst` or `.tzst`) and accepts optional `Options`, a
-`local fn(String)(bool)` filter, and an archive `prefix`.
-
-`extract` (as well as `extract_bytes`, `ZipReader.extract` and `TarReader.extract`) accepts an
-optional `archive.ExtractOptions` struct for DoS limits (`max_entries`, `max_total_size`,
-`max_file_size`, `max_ratio`), permission and modification-time restoration
-(`preserve_permissions`, `preserve_mtime`), `strip_components`, `overwrite` policy (`replace`,
-`skip`, `error`), `allow_symlinks`, `allow_hardlinks`, glob `include`/`exclude` patterns
-(`archive.glob_match`) and entry filtering.
-
-## ZIP
+Read and write ZIP or TAR archives entry by entry (or stream directly over any `io.Reader` / `io.Writer`):
 
 ```rust
-let zip = archive.ZipReader.open("site.zip") ! panic(E.message)
-each zip.entries as entry {
-    println(entry.name + " " + entry.size + " bytes")
-}
-if zip.has("index.html") {
-    let html = zip.read("index.html") ! panic(E.message) // the whole entry
-}
-let reader = zip.stream("video.mp4") ! panic(E.message)  // an io.Reader over one entry
-zip.read_into("big.csv", out) ! panic(E.message)         // into any io.Writer
-zip.extract("site") ! panic(E.message)
-zip.close()
-```
-
-`ZipReader.from_bytes(data)` reads an archive that is in memory, and `zip.entry_names()` lists
-all entry names. The central directory is read once, so any entry can be read without the ones
-before it, and several at the same time; direct-entry variants (`read_entry`, `read_entry_in`,
-`read_entry_into`, `read_entry_view`, `stream_entry`) skip the name lookup and allow reading
-duplicate entry names. The CRC-32 (hardware-accelerated via `valk.compress.crc32`) and size of
-every entry are checked as it is read.
-
-```rust
+// Write a ZIP with deflate, stored, Zstandard, or unknown-size streaming entries
 let zip = archive.ZipWriter.create("site.zip") ! panic(E.message)
 zip.add("index.html", html) ! panic(E.message)
-zip.add("data.bin", bytes, archive.Options { compress: false }) ! panic(E.message)
 zip.add("fast.json", json, archive.Options { compression: archive.Compression.zstd, level: 3 }) ! panic(E.message)
-zip.add_from("video.mp4", source, size) ! panic(E.message)   // streamed from an io.Reader
-let entry = zip.open_entry("live.log") ! panic(E.message)    // unknown-size streaming io.Writer
-entry.write("line 1\n") ! panic(E.message)
-entry.close() ! panic(E.message)
-zip.add_file("/tmp/report.pdf", "docs/report.pdf") ! panic(E.message)
-zip.add_dir("empty") ! panic(E.message)
-zip.add_tree("assets", "assets/") ! panic(E.message)         // a directory from disk
+let live = zip.open_entry("live.log") ! panic(E.message)
+live.write("line 1\n") ! panic(E.message)
+live.close() ! panic(E.message)
+zip.add_tree("assets", "assets/") ! panic(E.message)
 zip.close() ! panic(E.message)
-```
 
-`ZipWriter.new(out)` writes to any `io.Writer` and never seeks; `ZipWriter.in_memory()` builds
-an archive in memory for retrieval via `to_bytes()` / `to_buffer()`. Entries are deflated (or
-Zstandard-compressed with `Compression.zstd`, method 93), or stored when compression is not
-smaller. ZIP64 records are added when an entry, the archive or the number of entries needs them,
-and names/comments are marked as UTF-8 when needed.
-
-It reads stored, deflated and Zstandard (method 93) entries, ZIP64, data descriptors, UTF-8 names
-and comments (by flag or by Info-ZIP Unicode `0x7075`/`0x6375` fields), code page 437 names,
-Windows backslash paths, entry and archive comments, Unix modes/symlinks/UID/GID (`0x7875`),
-signed extended timestamps (`0x5455`), NTFS sub-second/post-2038 timestamps (`0x000a`), raw
-extra fields (`entry.extra_field(id)`), and archives with data in front of them, such as
-self-extractors.
-
-## TAR
-
-```rust
+// Stream a .tar.gz or .tar.zst in O(1) memory
 let tar = archive.TarReader.open("backup.tar.gz") ! panic(E.message)
 while true {
     let entry = tar.next() ! panic(E.message)
@@ -98,129 +46,46 @@ while true {
 }
 ```
 
-`TarReader.new(source)` reads any `io.Reader`, such as a socket or `io.stdin()`, and
-`TarReader.from_bytes(data)` reads an in-memory byte slice. Gzip and Zstandard (`.tar.zst`,
-`.tzst`) are both recognized by their magic bytes and decompressed as they stream in O(1) memory;
-compressed streams enforce `max_zstd_size` (1 GiB by default), `max_decompressed_size`, and
-`max_ratio`. `tar.read()`, `tar.read_in(buf)`, `tar.read_into(out)` and `tar.stream()` give the
-contents of the current entry; what is not read is skipped by `next`.
+## Highlights
 
-```rust
-let tar = archive.TarWriter.create("backup.tar.gz") ! panic(E.message) // gzip or zstd by extension
-tar.add("notes.txt", "hello") ! panic(E.message)
-tar.add_from("db.dump", source, size) ! panic(E.message)
-tar.add_symlink("latest", "db.dump") ! panic(E.message)
-tar.add_hardlink("db.bak", "db.dump") ! panic(E.message)
-tar.add_fifo("events.pipe") ! panic(E.message)
-tar.close() ! panic(E.message)
-```
+- **Auto-detected formats** — Recognizes ZIP (including self-extractors), TAR, `.tar.gz`/`.tgz`, and `.tar.zst`/`.tzst` by magic bytes (`detect`, `detect_file`, `extract`, `list`, `create`).
+- **Full ZIP support** — Stored, deflate, and Zstandard (method 93), ZIP64, random-access central directory, hardware-accelerated CRC-32, UTF-8/Info-ZIP/CP437 names, Unix modes, extended/NTFS timestamps, and `open_entry` streaming.
+- **Full TAR support** — Streaming O(1)-memory gzip and Zstandard decompression/compression, PAX headers (nanosecond mtimes, >8 GiB files, custom `pax_attr`), ustar, GNU long names/links, symlinks, hardlinks, and FIFOs.
+- **Safe extraction by default** — Zero `@unsafe` blocks; rejects path traversal (`..`, absolute paths, drive letters, NUL bytes, symlink/hardlink escapes & loops) with `unsafe_path`, sanitizes permission bits, and enforces DoS caps.
+- **Zero-copy & reusable handles** — Zero-copy `read_view`, buffer-reusing `read_in`, streaming `read_into`, and `reset*()` across `ZipReader`, `ZipWriter`, `TarReader`, and `TarWriter` (sharing `archive.Writer`).
+- **Typed errors** — `archive.Error` reports `.format`, `.checksum`, `.unsupported`, `.unsafe_path`, `.missing`, and `.io`.
 
-`TarWriter.new(out, gzip, level)` writes uncompressed or gzip-compressed TAR to any `io.Writer`,
-`TarWriter.new_zstd(out, level)` writes streaming Zstandard-compressed TAR in O(1) memory, and
-`TarWriter.in_memory()` / `TarWriter.in_memory_zstd()` build archives in memory for `to_bytes()`
-/ `to_buffer()`. Archives are written in the PAX format: ustar headers with `uid`/`gid`/`uname`/`gname`,
-plus PAX records for long or non-ASCII names/links/owners, sizes from 8 GiB, sub-second or
-out-of-range mtimes, and custom PAX attributes (`Options.pax`). It reads ustar, PAX (global
-headers, deletions, nanosecond mtimes, custom attributes via `entry.pax_attr(key)`), GNU long
-names and links, FIFOs, and base-256 numbers.
+<details>
+<summary><strong>Ergonomic vs. high-performance APIs</strong></summary>
 
-## High-performance APIs
+| Task | Ergonomic API | High-Performance API |
+| :--- | :--- | :--- |
+| Whole archive | `extract`, `extract_bytes`, `list`, `list_bytes`, `create` | Pass `ExtractOptions` (`max_entries`, `max_total_size`, `max_file_size`, `max_ratio`, `include`/`exclude` globs) |
+| Read ZIP entry | `zip.read(name)`, `zip.has(name)`, `zip.entry_names()` | `read_view(name)` (zero-copy stored `&[u8]`), `read_in(name, buf)`, `read_into(name, w)`, `read_entry*` (skips name lookup) |
+| Read TAR entry | `tar.read()`, `tar.stream()` | `tar.read_in(buf)`, `tar.read_into(w, max_size)` (O(1) memory for `.tar.gz` & `.tar.zst`) |
+| Write archive | `add`, `add_file`, `add_dir`, `add_tree`, `in_memory()` | `add_from(name, reader, size)`, `zip.open_entry(name)` (ZIP64 streaming `io.Writer`), `TarWriter.new_zstd` |
+| Reuse handles | Open/create per archive | `ZipWriter.reset`, `ZipReader.reset_bytes`, `TarWriter.reset` / `reset_zstd`, `TarReader.reset` / `reset_bytes` |
 
-Alongside the ergonomic `read` / `add` / `extract` helpers, safe zero-copy, buffer-reusing and
-streaming APIs avoid allocations on hot paths:
+</details>
 
-- `ZipReader.read_view(name)` / `read_entry_view(entry)`: zero-copy `&[u8]` slice directly into
-  an in-memory archive for stored entries (returns `null` when file-backed or compressed),
-  verifying CRC-32 and size first.
-- `ZipReader.read_in(name, out)` / `read_entry_in(entry, out)` and `TarReader.read_in(out)`: read
-  directly into a reusable caller-owned `local mut &[u8]` buffer without allocating output strings.
-- `ZipReader.read_into(name, out, max_size)` / `read_entry_into(entry, out, max_size)` and
-  `TarReader.read_into(out, max_size)`: stream into any `io.Writer` using reused internal scratch
-  buffers.
-- `ZipReader.read(name, max_size)` / `read_entry(entry, max_size)` and `TarReader.read(max_size)`:
-  cap per-entry memory against untrusted inputs; in-memory ZIP reads use a direct single-pass
-  inflate/unzstd fast path.
-- `ZipWriter.open_entry(name, options)`: returns a `ZipEntryWriter` (`io.Writer` + `io.Closer`)
-  that streams unknown-size entries with a ZIP64 data descriptor without buffering.
-- Reusable handles via `ZipWriter.reset(out)`, `ZipReader.reset_bytes(data)`,
-  `TarWriter.reset(out, gzip, level)`, `TarWriter.reset_zstd(out, level)`,
-  `TarReader.reset(source)` and `TarReader.reset_bytes(data)` avoid buffer reallocations across
-  archives in hot loops.
-- Both `TarWriter.new_zstd` and `TarReader` stream `.tar.zst` in O(1) memory via
-  `valk.compress.Compressor` / `Decompressor`.
+<details>
+<summary><strong>Entry options, extraction limits &amp; format notes</strong></summary>
 
-## Entries and options
+- **`Entry` metadata**: `name`, `kind` (`file`, `directory`, `symlink`, `hardlink`, `fifo`, `other` + `is_*()`), `size`, `mode`, `mtime`, `mtime_nsec`, `link`, ZIP `crc`/`method`/`comment`/`extra_field(id)`, and TAR/Unix `uid`/`gid`/`uname`/`gname`/`pax_attr(key)`.
+- **`archive.Options`** (writing): `mode` (`0` = defaults), `mtime` (`null` = now), `mtime_nsec`, `compress` (`true`), `level` (`6`, 1–9), `compression` (`.deflate` or `.zstd`), `comment`, `extra`, `uid`/`gid`, `uname`/`gname`, `pax`.
+- **`archive.ExtractOptions`** (extracting): `max_entries` (`100000`), `max_total_size` (`1 GiB`), `max_file_size` (`0`), `max_ratio` (`0`), `preserve_permissions` (`true`), `preserve_mtime` (`false`), `strip_components` (`0`), `overwrite` (`.replace` / `.skip` / `.error`), `allow_symlinks` (`true`), `allow_hardlinks` (`true`), `include` / `exclude` globs (`archive.glob_match`), `filter` predicate.
+- **Safety notes**: ZIP archives are validated completely before writing; TAR streams validate entries as they arrive. Hard links extract as bounded copies; devices/FIFOs are skipped.
+- **Not supported**: ZIP encryption, compression methods other than stored/deflate/zstd, split/spanned ZIPs, in-place updates; TAR GNU sparse files (read as `other`), bzip2/xz; restoring file owners (and `add_tree` skips symlinks on Windows).
 
-An `Entry` has a `name` (with `/` between components and no trailing `/`), a `kind` (`file`,
-`directory`, `symlink`, `hardlink`, `fifo` or `other`), helpers `is_file()`, `is_dir()`,
-`is_symlink()`, `is_hardlink()` and `is_fifo()`, the `size` of its contents, its `mode` such as
-`0c644`, its `mtime` in Unix seconds plus `mtime_nsec` sub-second nanoseconds, the `link` target
-of a link, `crc`/`method`/`comment`/`extra`/`extra_field(id)` (ZIP), and
-`uid`/`gid`/`uname`/`gname`/`pax`/`pax_attr(key)` (TAR / ZIP Unix extra).
+</details>
 
-`archive.Options` sets how an entry is written; every field has a default:
+<details>
+<summary><strong>Benchmarks</strong></summary>
 
-| Option | Default | |
-|---|---|---|
-| `mode` | `0` | Permission bits; `0` means `0c644` for files, `0c755` for directories, `0c777` for symlinks (or disk mode in `add_file`/`add_tree`). |
-| `mtime` | `null` | Modification time in Unix seconds; `null` means now (or disk mtime in `add_file`/`add_tree`). |
-| `mtime_nsec` | `0` | Sub-second modification time in nanoseconds (`0..999_999_999`); written in TAR PAX `mtime` and ZIP NTFS `0x000a` when non-zero. |
-| `compress` | `true` | ZIP: compress the contents. |
-| `level` | `6` | ZIP: the compression level, 1 to 9. |
-| `compression` | `Compression.deflate` | ZIP: `Compression.deflate` (method 8) or `Compression.zstd` (method 93). |
-| `comment` | `""` | ZIP: optional entry comment. |
-| `extra` | `""` | ZIP: optional custom raw extra field bytes. |
-| `uid` / `gid` | `0` | TAR: numeric owner user/group IDs (uses PAX when exceeding ustar octal range). |
-| `uname` / `gname` | `""` | TAR: owner user/group names (uses PAX when > 32 bytes or non-ASCII). |
-| `pax` | `null` | TAR: optional `Map[String]` of custom PAX extended header attributes. |
-
-`archive.ExtractOptions` controls extraction safety, limits and behavior:
-
-| Option | Default | |
-|---|---|---|
-| `max_entries` | `100000` | Maximum entries processed (`0` = unlimited). |
-| `max_total_size` | `1073741824` | Maximum total bytes written across all entries, 1 GiB (`0` = unlimited). |
-| `max_file_size` | `0` | Maximum bytes for a single file (`0` = unlimited). |
-| `max_ratio` | `0` | Maximum uncompressed-to-compressed ratio (`0` = unlimited) for decompression-bomb protection. |
-| `preserve_permissions` | `true` | Restore sanitized permission bits on extracted files and directories. |
-| `preserve_mtime` | `false` | Restore modification times (including nanoseconds) on extracted files and directories. |
-| `strip_components` | `0` | Drop leading path components (like `tar --strip-components=N`). |
-| `overwrite` | `Overwrite.replace` | Existing destination policy: `replace`, `skip` or `error`. |
-| `allow_symlinks` | `true` | Reject symlinks with `unsafe_path` when `false`. |
-| `allow_hardlinks` | `true` | Reject TAR hard links with `unsafe_path` when `false`. |
-| `include` | `null` | Optional `Array[String]` of glob patterns (`*`, `**`, `?`, `[a-z]`); only matching entries are extracted. |
-| `exclude` | `null` | Optional `Array[String]` of glob patterns; matching entries are skipped. |
-| `filter` | `null` | Optional `fn(Entry)(bool)` predicate; only matching entries are extracted. |
-
-`ZipWriter` and `TarWriter` share the `archive.Writer` interface, so code can write either.
-
-## Safe extraction
-
-The library contains zero `@unsafe` blocks and uses checked arithmetic and bounded preallocations
-on all untrusted archive headers.
-
-Extracting never writes outside the destination. An entry with an absolute name, a drive letter,
-a NUL byte, a `..` component, a symlink or chained symlink (`sub/a -> ..` + `sub/b -> a/..`) or
-hard link whose target leads out of the destination, a symlink loop, or a path that runs through a
-symlink throws `unsafe_path`. A ZIP archive is checked as a whole before anything is written; a
-TAR archive is a stream, so the entries before the unsafe one are written. Files keep their mode
-without setuid, setgid, sticky and group/other write bits, devices and FIFOs are skipped, and a
-hard link becomes a copy (counted against extraction size limits). Writers refuse unsafe names.
-
-## Errors
-
-`archive.Error` has a `message` and one of these variants: `format` (not a valid archive, or cut
-short), `checksum` (a CRC-32, TAR header checksum or Zstandard checksum does not match),
-`unsupported`, `unsafe_path`, `missing` (no entry with that name) and `io`.
-
-## Benchmarks
-
-One tree of 1201 files, 360 MB (1000 log files of 100 KB, 200 random files of 250 KB and one
-200 MB log), on tmpfs, best of three runs on one machine. Deflate level 6 everywhere. Extraction
-reads the same archive for every tool. `python3 bench/bench.py` reproduces it.
+1,201 files (360 MB total: 1,000 × 100 KB logs, 200 × 250 KB random files, 1 × 200 MB log) on tmpfs, best of 3 runs, deflate level 6 (`valk.compress` is pure Valk; Python uses zlib). Reproduce with `python3 bench/bench.py`.
 
 | Task | valk-archive | Info-ZIP / GNU tar | Python 3.14 |
-|---|---|---|---|
+| :--- | :---: | :---: | :---: |
 | Create `.zip` | 16.3 s | 16.4 s (`zip -r`) | 7.4 s (`zipfile`) |
 | Extract `.zip` | 1.12 s | 1.28 s (`unzip`) | 0.39 s |
 | Create `.tar.gz` | 16.5 s | 16.2 s (`tar -czf`) | 11.0 s (`tarfile`) |
@@ -228,24 +93,19 @@ reads the same archive for every tool. `python3 bench/bench.py` reproduces it.
 | Create `.tar` | 0.21 s | 0.18 s | 0.19 s |
 | Extract `.tar` | 0.22 s | 0.18 s | 0.26 s |
 
-Compression and decompression run in `valk.compress`, which is pure Valk; Python uses zlib.
-
-## Not supported
-
-- ZIP: encryption, compression methods other than stored, deflate and Zstandard (e.g. bzip2,
-  LZMA, Deflate64), split and spanned archives, and updating an archive in place.
-- TAR: GNU sparse files (read as `other`), bzip2 and xz compression.
-- Extraction does not restore owners. Symlinks are written only where the OS allows it; `add_tree`
-  skips them on Windows.
+</details>
 
 ## Development
 
-`make test` runs the suite, `make example` runs the example, `make lint` checks the sources and
-`make docs` regenerates the API documentation. `python3 tests/crosscheck.py` regenerates the
-archives in `tests/samples` (written by Python, Info-ZIP and GNU tar) and what Python reads from
-them. `sh bench/crosscheck.sh` checks the other direction: archives written by this package must
-read and extract the same with Python, `unzip`, GNU tar and bsdtar. `python3 bench/bench.py`
-runs the benchmarks.
+```sh
+make test                    # Run the test suite
+make example                 # Run the included example
+make lint                    # Lint with --deny-warnings
+make docs                    # Regenerate docs/api.md and docs/api-full.md
+python3 tests/crosscheck.py  # Regenerate Python/Info-ZIP/GNU tar interop samples
+sh bench/crosscheck.sh       # Verify output with Python, unzip, GNU tar & bsdtar
+python3 bench/bench.py       # Run benchmarks
+```
 
 ## License
 
