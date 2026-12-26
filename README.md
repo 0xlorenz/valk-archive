@@ -2,7 +2,7 @@
 
 Safe, streaming ZIP and TAR archives in pure Valk — read, create, and extract `.zip`, `.tar`, `.tar.gz`, and `.tar.zst` with built-in path-traversal protection.
 
-**[Example](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md)**
+**[API Reference](docs/api.md) · [Full API](docs/api-full.md)**
 
 ## Install
 
